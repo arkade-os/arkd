@@ -802,6 +802,66 @@
           }
         }
       ]
+    },
+    {
+      "name": "node output amount above MAX_MONEY",
+      "err": "INVALID_NODE_TX",
+      "signerPubkey": "03b06b4a33db31fe1bb81f46dd717ac4d2f546bede721291f25a09c537cff9e505",
+      "vtxoTreeExpiry": {
+        "type": "block",
+        "value": 144
+      },
+      "commitmentTx": "cHNidP8BAF4CAAAAARLNG+JdGVZuw/ue3Sviy7nut4HnrfgCGembicxKZvhJAQAAAAD/////AbgLAAAAAAAAIlEgoegdfmWLzhIJigAjx/udwHIUUnEWwRnNNmJPqsSgdJ0AAAAAAAAA",
+      "vtxoTree": [
+        {
+          "txid": "6ddb2e1ce487660e17a6b21e2bb16ab69b276946f876968061118e70d59f3a10",
+          "tx": "cHNidP8BAJIDAAAAAfjEM7V3/jPgrl3Zzuk0tZCX70HbLjf3/kdX1gwg3EOaAAAAAAD/////AwFAB1rwdQcAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAC58P4pQ+K+P8gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAAAAAAAAARRAk5zAAAAAAAN3mNvc2lnbmVyAAAAACEDgdPTYjo9xXnAzV6epDKfqHVrO9v9iSymMwyhnyln8XMN3mNvc2lnbmVyAAAAASEDsGtKM9sx/hu4H0bdcXrE0vVGvt5yEpHyWgnFN8/55QUH3mV4cGlyeQKQAAAAAAA=",
+          "children": {}
+        },
+        {
+          "txid": "c78f284f9dd1001d98f4e91e1abe1a5bcc2d9c7a8ece4bfb8cedab7f92c662ac",
+          "tx": "cHNidP8BAGkDAAAAAfjEM7V3/jPgrl3Zzuk0tZCX70HbLjf3/kdX1gwg3EOaAQAAAAD/////AtAHAAAAAAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAAAAAAAAAAEUQJOcwAAAAAADd5jb3NpZ25lcgAAAAAhAniVuRd8gB2TB7Y5OTB1COJWkpMOYQmYYsduR5PdsIGuDd5jb3NpZ25lcgAAAAEhA7BrSjPbMf4buB9G3XF6xNL1Rr7echKR8loJxTfP+eUFB95leHBpcnkCkAAAAAA=",
+          "children": {}
+        },
+        {
+          "txid": "9a43dc200cd65747fef7372edb41ef9790b534e9ced95daee033fe77b533c4f8",
+          "tx": "cHNidP8BAJYDAAAAAeBuZEZzUHlRI8LCJYnvtkHUhvzIUU5jIlVzMqDjmhQQAAAAAAD/////A+gDAAAAAAAAIlEgirJhHRFCixbaH0uaN0l9uufFijstms5Qsk89IARWcLjQBwAAAAAAACJRIDyIGVOEHR2j2/FWgayrZZOtd7mC1BDwlEWy9s33SEVsAAAAAAAAAAAEUQJOcwAAAAAADd5jb3NpZ25lcgAAAAAhAniVuRd8gB2TB7Y5OTB1COJWkpMOYQmYYsduR5PdsIGuDd5jb3NpZ25lcgAAAAEhA4HT02I6PcV5wM1enqQyn6h1azvb/YkspjMMoZ8pZ/FzDd5jb3NpZ25lcgAAAAIhA7BrSjPbMf4buB9G3XF6xNL1Rr7echKR8loJxTfP+eUFB95leHBpcnkCkAAAAAAA",
+          "children": {
+            "0": "6ddb2e1ce487660e17a6b21e2bb16ab69b276946f876968061118e70d59f3a10",
+            "1": "c78f284f9dd1001d98f4e91e1abe1a5bcc2d9c7a8ece4bfb8cedab7f92c662ac"
+          }
+        }
+      ]
+    },
+    {
+      "name": "negative node output amount",
+      "err": "INVALID_NODE_TX",
+      "signerPubkey": "03b06b4a33db31fe1bb81f46dd717ac4d2f546bede721291f25a09c537cff9e505",
+      "vtxoTreeExpiry": {
+        "type": "block",
+        "value": 144
+      },
+      "commitmentTx": "cHNidP8BAF4CAAAAARLNG+JdGVZuw/ue3Sviy7nut4HnrfgCGembicxKZvhJAQAAAAD/////AbgLAAAAAAAAIlEgBsco33VCaMqQ/N1G5a/YiSA6yiiPRqjFdcIutZsIA18AAAAAAAAA",
+      "vtxoTree": [
+        {
+          "txid": "1853131a4de35347a2462893ad1a868abc3ffd0c92c5ed9f4627012c1a252bc1",
+          "tx": "cHNidP8BAGkDAAAAAUEMDo4hyaCZY1YlEeXnWjr+jlQhj1n7j54TQYIbSPRCAQAAAAD/////AtAHAAAAAAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAAAAAAAAAAEUQJOcwAAAAAADd5jb3NpZ25lcgAAAAAhAhJj+vfFReFGRO0QBeHLuDvxGrz0oJoVJMslcecX/iwcDd5jb3NpZ25lcgAAAAEhA7BrSjPbMf4buB9G3XF6xNL1Rr7echKR8loJxTfP+eUFB95leHBpcnkCkAAAAAA=",
+          "children": {}
+        },
+        {
+          "txid": "87127fb15d63f68d14034388c15f20d1a0b1269947e9de7454456e3f04b3a4cc",
+          "tx": "cHNidP8BAJIDAAAAAUEMDo4hyaCZY1YlEeXnWjr+jlQhj1n7j54TQYIbSPRCAAAAAAD/////A+kDAAAAAAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAC//////////8gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAAAAAAAAARRAk5zAAAAAAAN3mNvc2lnbmVyAAAAACEDsGtKM9sx/hu4H0bdcXrE0vVGvt5yEpHyWgnFN8/55QUN3mNvc2lnbmVyAAAAASED70Of6lMV3nbMkWbGBEaV+a6EXZhvTDoO4VGtbYm2MKEH3mV4cGlyeQKQAAAAAAA=",
+          "children": {}
+        },
+        {
+          "txid": "42f4481b8241139e8ffb598f21548efe3a5ae7e51125566399a0c9218e0e0c41",
+          "tx": "cHNidP8BAJYDAAAAAS+/B1mNArkdKKfydo32TZHVYYalsCK3P467xx41O+btAAAAAAD/////A+gDAAAAAAAAIlEgm6PykXOrT47GoFgxlnGwZNY75qjwH6pX+xatMOpeD8HQBwAAAAAAACJRIG4/ubq4rdr0MuBAhf8Nh26o5n5agLUk+O0tI4sg/QvCAAAAAAAAAAAEUQJOcwAAAAAADd5jb3NpZ25lcgAAAAAhAhJj+vfFReFGRO0QBeHLuDvxGrz0oJoVJMslcecX/iwcDd5jb3NpZ25lcgAAAAEhA7BrSjPbMf4buB9G3XF6xNL1Rr7echKR8loJxTfP+eUFDd5jb3NpZ25lcgAAAAIhA+9Dn+pTFd52zJFmxgRGlfmuhF2Yb0w6DuFRrW2JtjChB95leHBpcnkCkAAAAAAA",
+          "children": {
+            "0": "87127fb15d63f68d14034388c15f20d1a0b1269947e9de7454456e3f04b3a4cc",
+            "1": "1853131a4de35347a2462893ad1a868abc3ffd0c92c5ed9f4627012c1a252bc1"
+          }
+        }
+      ]
     }
   ]
 }

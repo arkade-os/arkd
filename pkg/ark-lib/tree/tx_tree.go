@@ -4,12 +4,14 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/btcsuite/btcd/blockchain"
+	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/psbt/v2"
 )
 
 // LeafOutput represents the output of a leaf transaction.
 type LeafOutput struct {
-	Amount    uint64
+	Amount uint64
 	Script string
 }
 
@@ -215,6 +217,14 @@ func (t *TxTree) Validate() error {
 
 	if nbOfInputs != 1 {
 		return fmt.Errorf("unexpected number of inputs: %d, expected 1", nbOfInputs)
+	}
+
+	// Each node must be broadcastable on its own. The parent/child sum checks
+	// below only compare totals, so without this a node could carry an output
+	// that is negative or above MAX_MONEY (offset by a sibling) and still pass,
+	// leaving a tree that validates here but is rejected by consensus.
+	if err := blockchain.CheckTransactionSanity(btcutil.NewTx(t.Root.UnsignedTx)); err != nil {
+		return fmt.Errorf("%w %s: %v", ErrInvalidNodeTx, t.Root.UnsignedTx.TxID(), err)
 	}
 
 	// The children map can't be bigger than the number of outputs (excluding the P2A).

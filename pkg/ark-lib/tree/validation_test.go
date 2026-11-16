@@ -80,6 +80,7 @@ var fixtureSentinelErrs = map[string]error{
 	"INVALID_AMOUNT":                tree.ErrInvalidAmount,
 	"BATCH_OUTPUT_MISMATCH":         tree.ErrBatchOutputMismatch,
 	"INVALID_BATCH_OUTPUTS_NUM":     tree.ErrInvalidBatchOutputsNum,
+	"INVALID_NODE_TX":               tree.ErrInvalidNodeTx,
 }
 
 // fixtureFile is the on disk shape of the fixture file. Everything a validation

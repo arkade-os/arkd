@@ -28,6 +28,7 @@ var (
 	ErrBatchOutputMismatch        = fmt.Errorf(
 		"invalid vtxo tree root, tx input does not match batch outpoint",
 	)
+	ErrInvalidNodeTx = fmt.Errorf("node tx is not broadcastable")
 )
 
 const batchOutputIndex = 0
