@@ -82,12 +82,20 @@ func unaryLogger(
 	ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler,
 ) (any, error) {
 	log.Debugf("gRPC method: %s", info.FullMethod)
-	return handler(ctx, req)
+	resp, err := handler(ctx, req)
+	if err != nil {
+		log.WithError(err).Warnf("gRPC method failed: %s", info.FullMethod)
+	}
+	return resp, err
 }
 
 func streamLogger(
 	srv any, stream grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler,
 ) error {
 	log.Debugf("gRPC method: %s", info.FullMethod)
-	return handler(srv, stream)
+	err := handler(srv, stream)
+	if err != nil {
+		log.WithError(err).Warnf("gRPC method failed: %s", info.FullMethod)
+	}
+	return err
 }

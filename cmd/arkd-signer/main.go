@@ -1,9 +1,11 @@
 package main
 
 import (
+	"context"
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/arkade-os/arkd/pkg/arkd-signer/config"
 	grpcservice "github.com/arkade-os/arkd/pkg/arkd-signer/interface/grpc"
@@ -11,16 +13,28 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
+// Version is set at build time via -ldflags.
+var Version = "dev"
+
 func main() {
+	// Before the config, so that an invalid config is exported too.
+	shutdownTelemetry, err := telemetry.Setup(context.Background(), Version)
+	if err != nil {
+		log.Fatalf("failed to initialize telemetry: %s", err)
+	}
+	// Runs on log.Fatal and log.Exit, flushing the buffered logs.
+	log.RegisterExitHandler(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = shutdownTelemetry(ctx)
+	})
+
 	cfg, err := config.LoadConfig()
 	if err != nil {
 		log.Fatalf("invalid arkd-signer config: %s", err)
 	}
 
 	log.SetLevel(log.Level(cfg.LogLevel))
-	if cfg.OtelCollectorEndpoint != "" {
-		log.AddHook(telemetry.NewOTelHook())
-	}
 
 	svc, err := grpcservice.NewService(cfg)
 	if err != nil {
@@ -35,7 +49,8 @@ func main() {
 	}
 	log.Infof("arkd-signer listens on: %v", cfg.Port)
 
-	log.RegisterExitHandler(svc.Stop)
+	// Deferred so it runs before the telemetry flush, which then exports its logs.
+	log.DeferExitHandler(svc.Stop)
 
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(

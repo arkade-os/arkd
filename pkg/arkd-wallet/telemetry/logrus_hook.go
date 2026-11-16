@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/sirupsen/logrus"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/log"
 	"go.opentelemetry.io/otel/log/global"
 	"go.opentelemetry.io/otel/trace"
@@ -61,17 +62,17 @@ func (h *OTelHook) Fire(e *logrus.Entry) error {
 	rec := log.Record{}
 	rec.SetTimestamp(e.Time)
 	rec.SetSeverity(mapLevel(e.Level))
-	rec.SetBody(log.StringValue(e.Message))
+	rec.SetBody(attribute.StringValue(e.Message))
 
 	rec.AddAttributes(
-		log.String("log.kind", "app"),
-		log.String("logger", "arkd.wallet"),
-		log.String("level", e.Level.String()),
+		attribute.String("log.kind", "app"),
+		attribute.String("logger", "arkd.wallet"),
+		attribute.String("level", e.Level.String()),
 	)
 
 	// include fields as attributes
 	for k, v := range e.Data {
-		rec.AddAttributes(log.String(k, toString(v)))
+		rec.AddAttributes(attribute.String(k, toString(v)))
 	}
 
 	// observed ts (optional)

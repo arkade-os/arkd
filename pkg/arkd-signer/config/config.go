@@ -15,20 +15,18 @@ import (
 )
 
 var (
-	Port                  = "PORT"
-	LogLevel              = "LOG_LEVEL"
-	SecretKey             = "SECRET_KEY"
-	DeprecatedKeys        = "DEPRECATED_KEYS"
-	OtelCollectorEndpoint = "OTEL_COLLECTOR_ENDPOINT"
+	Port           = "PORT"
+	LogLevel       = "LOG_LEVEL"
+	SecretKey      = "SECRET_KEY"
+	DeprecatedKeys = "DEPRECATED_KEYS"
 
 	defaultPort     = 6061
 	defaultLogLevel = int(log.InfoLevel)
 )
 
 type Config struct {
-	Port                  uint32
-	LogLevel              int
-	OtelCollectorEndpoint string
+	Port     uint32
+	LogLevel int
 
 	SignerSvc *application.Signer `json:"-"`
 }
@@ -46,10 +44,9 @@ func LoadConfig() (*Config, error) {
 	}
 
 	return &Config{
-		Port:                  viper.GetUint32(Port),
-		LogLevel:              viper.GetInt(LogLevel),
-		OtelCollectorEndpoint: viper.GetString(OtelCollectorEndpoint),
-		SignerSvc:             signerSvc,
+		Port:      viper.GetUint32(Port),
+		LogLevel:  viper.GetInt(LogLevel),
+		SignerSvc: signerSvc,
 	}, nil
 }
 
