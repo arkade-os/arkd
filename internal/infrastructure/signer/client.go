@@ -2,8 +2,12 @@ package signerclient
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/hex"
 	"fmt"
+	"net"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/btcsuite/btcd/btcec/v2"
@@ -13,6 +17,7 @@ import (
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"go.opentelemetry.io/otel"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 )
 
@@ -23,9 +28,16 @@ type signerClient struct {
 
 // New creates a ports.WalletService backed by a gRPC client.
 func New(addr, otelCollectorEndpoint string) (ports.SignerService, error) {
-	// TODO: support TLS.
+	endpoint, err := parseAddress(addr)
+	if err != nil {
+		return nil, err
+	}
+	creds := insecure.NewCredentials()
+	if endpoint.Scheme == "https" {
+		creds = credentials.NewTLS(&tls.Config{MinVersion: tls.VersionTLS12})
+	}
 	opts := []grpc.DialOption{
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithTransportCredentials(creds),
 	}
 	if otelCollectorEndpoint != "" {
 		otelHandler := otelgrpc.NewClientHandler(
@@ -34,7 +46,7 @@ func New(addr, otelCollectorEndpoint string) (ports.SignerService, error) {
 		opts = append(opts, grpc.WithStatsHandler(otelHandler))
 	}
 	conn, err := grpc.NewClient(
-		addr,
+		endpoint.Host,
 		opts...,
 	)
 	if err != nil {
@@ -107,4 +119,24 @@ func (c *signerClient) SignTransaction(
 		return "", err
 	}
 	return resp.GetSignedTx(), nil
+}
+
+func parseAddress(addr string) (*url.URL, error) {
+	if !strings.Contains(addr, "://") {
+		addr = "http://" + addr
+	}
+	endpoint, err := url.Parse(addr)
+	if err != nil || (endpoint.Scheme != "http" && endpoint.Scheme != "https") ||
+		endpoint.Hostname() == "" || (endpoint.Path != "" && endpoint.Path != "/") ||
+		endpoint.RawQuery != "" {
+		return nil, fmt.Errorf("signer address must be host:port or http(s)://host[:port]")
+	}
+	if endpoint.Port() == "" {
+		port := "80"
+		if endpoint.Scheme == "https" {
+			port = "443"
+		}
+		endpoint.Host = net.JoinHostPort(endpoint.Hostname(), port)
+	}
+	return endpoint, nil
 }

@@ -83,7 +83,7 @@ The `arkd` server can be configured using environment variables and the admin se
 | `ARKD_ARKADE_EXPLORER_URL`          | Arkade explorer URL                                                             | `https://arkade.space`         |
 | `ARKD_ALERT_MANAGER_URL`            | AlertManager URL for pushing alerts                                             | -                              |
 | `ARKD_WALLET_ADDR`                  | The arkd wallet address to connect to in the form `host:port`                   | -                              |
-| `ARKD_SIGNER_ADDR`                  | The signer address to connect to in the form `host:port` (required)             | -                              |
+| `ARKD_SIGNER_ADDR`                  | The signer address to connect to, as `host:port` or `http(s)://host[:port]`; `https` uses TLS (required) | -                              |
 | `ARKD_NO_MACAROONS`                 | Disable macaroon authentication                                                 | `false`                        |
 | `ARKD_NO_TLS`                       | Disable TLS                                                                     | `true`                         |
 | `ARKD_UNLOCKER_TYPE`                | Wallet unlocker type (env, file) to enable auto-unlock                          | -                              |
