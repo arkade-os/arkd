@@ -245,6 +245,11 @@ func TestValidateBoardingInput(t *testing.T) {
 	longTapscripts := encodeScript(longDelay)
 	shortTapscripts := encodeScript(shortDelay)
 	blockTapscripts := encodeScript(blockDelay)
+	noExitScript := &script.TapscriptsVtxoScript{Closures: []script.Closure{
+		&script.MultisigClosure{PubKeys: []*btcec.PublicKey{owner, signer}},
+	}}
+	noExitTapscripts, err := noExitScript.Encode()
+	require.NoError(t, err)
 
 	fundingWithAmounts := func(amounts ...int64) fundingTx {
 		tx := wire.MsgTx{}
@@ -300,6 +305,13 @@ func TestValidateBoardingInput(t *testing.T) {
 			input    boardingIntentInput
 			settings ports.Settings
 		}{
+			{
+				name:     "no exit leaf",
+				funding:  funding,
+				getTip:   noTip,
+				input:    boardingInput(0, noExitTapscripts),
+				settings: settings,
+			},
 			{
 				name:     "exit delay in seconds not expired, locktime disabled",
 				funding:  funding,
@@ -368,6 +380,30 @@ func TestValidateBoardingInput(t *testing.T) {
 			settings    ports.Settings
 			errContains string
 		}{
+			{
+				name:        "no exit leaf with amount below minimum",
+				funding:     fundingWithAmounts(10),
+				getTip:      noTip,
+				input:       boardingInput(0, noExitTapscripts),
+				settings:    settings,
+				errContains: "lower than min utxo amount",
+			},
+			{
+				name:        "no exit leaf with amount above maximum",
+				funding:     fundingWithAmounts(9_000_000),
+				getTip:      noTip,
+				input:       boardingInput(0, noExitTapscripts),
+				settings:    settings,
+				errContains: "higher than max utxo amount",
+			},
+			{
+				name:        "no exit leaf with vout out of range",
+				funding:     funding,
+				getTip:      noTip,
+				input:       boardingInput(5, noExitTapscripts),
+				settings:    settings,
+				errContains: "invalid vout index",
+			},
 			{
 				name:        "exit delay in seconds expired",
 				funding:     funding,

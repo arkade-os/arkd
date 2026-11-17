@@ -18,6 +18,7 @@ import (
 	"time"
 
 	arklib "github.com/arkade-os/arkd/pkg/ark-lib"
+	"github.com/arkade-os/arkd/pkg/ark-lib/script"
 	"github.com/arkade-os/arkd/pkg/ark-lib/tree"
 	"github.com/arkade-os/arkd/pkg/ark-lib/txutils"
 	clientlib "github.com/arkade-os/arkd/pkg/client-lib"
@@ -286,6 +287,22 @@ func batchSettleBounded(
 	)
 }
 
+// batchCollaborativeExitBounded bounds the SDK-level batchsession.CollaborativeExit, used by the
+// tests that exit hand-built vtxos the wallet would not select.
+func batchCollaborativeExitBounded(
+	ctx context.Context, args batchsession.CollaborativeExitArgs, opts ...batchsession.Option,
+) (*batchsession.BatchTxRes, error) {
+	return runBounded(
+		ctx, batchWait,
+		fmt.Sprintf(
+			"batch collaborative exit of %d sats to %s", args.Receiver.Amount, args.Receiver.To,
+		),
+		func(callCtx context.Context) (*batchsession.BatchTxRes, error) {
+			return batchsession.CollaborativeExit(callCtx, args, opts...)
+		},
+	)
+}
+
 // joinBatchBounded bounds batchsession.JoinBatch, used by the tests that drive
 // the batch flow through their own event handler. Those handlers deliberately
 // misbehave, which makes reaching a terminal state the server's job alone —
@@ -313,6 +330,19 @@ func sendOffChainBounded(
 		fmt.Sprintf("offchain send of %d output(s) by %s", len(receivers), walletID(client)),
 		func(callCtx context.Context) (*wallet.SendOffChainRes, error) {
 			return client.SendOffChain(callCtx, receivers, opts...)
+		},
+	)
+}
+
+// offchaintxSendBounded bounds the SDK-level offchaintx.Send, used by the tests that spend
+// hand-built vtxos the wallet would not select.
+func offchaintxSendBounded(
+	ctx context.Context, args offchaintx.SendArgs, opts ...offchaintx.Option,
+) (*offchaintx.OffchainTxRes, error) {
+	return runBounded(
+		ctx, offchainWait, fmt.Sprintf("offchain send of %d vtxo(s)", len(args.Vtxos)),
+		func(callCtx context.Context) (*offchaintx.OffchainTxRes, error) {
+			return offchaintx.Send(callCtx, args, opts...)
 		},
 	)
 }
@@ -1081,6 +1111,95 @@ func faucetOffchainWithAddress(t *testing.T, addr string, amount float64) client
 	require.NotEmpty(t, incomingFunds)
 
 	return incomingFunds[0]
+}
+
+// fundVtxoWithoutExitLeaf makes sender pay amount offchain to a vtxo whose only leaf is a
+// multisig of owner and the server, so it has no unilateral exit path. The wallet of the owner
+// can't discover it, so the vtxo is returned with tapscripts and signing closure set, ready to
+// be passed as input to the SDK primitives.
+func fundVtxoWithoutExitLeaf(
+	t *testing.T, sender, owner wallet.Wallet, amount uint64,
+) clientlib.Vtxo {
+	t.Helper()
+	ctx := t.Context()
+
+	key, err := owner.Identity().GetKey(ctx, "")
+	require.NoError(t, err)
+	_, ownerAddr, _, err := owner.Receive(ctx)
+	require.NoError(t, err)
+	decodedAddr, err := arklib.DecodeAddressV0(ownerAddr.Address)
+	require.NoError(t, err)
+
+	vtxoScript := script.TapscriptsVtxoScript{Closures: []script.Closure{
+		&script.MultisigClosure{PubKeys: []*btcec.PublicKey{key.PubKey, decodedAddr.Signer}},
+	}}
+	require.Empty(t, vtxoScript.ExitClosures())
+
+	tapKey, _, err := vtxoScript.TapTree()
+	require.NoError(t, err)
+	tapscripts, err := vtxoScript.Encode()
+	require.NoError(t, err)
+	pkScript, err := script.P2TRScript(tapKey)
+	require.NoError(t, err)
+
+	addr := arklib.Address{HRP: decodedAddr.HRP, VtxoTapKey: tapKey, Signer: decodedAddr.Signer}
+	encodedAddr, err := addr.EncodeV0()
+	require.NoError(t, err)
+
+	res, err := sendOffChainBounded(
+		ctx, sender, []clientlib.Receiver{{To: encodedAddr, Amount: amount}},
+	)
+	require.NoError(t, err)
+	require.NotEmpty(t, res.Txid)
+
+	var vtxo clientlib.Vtxo
+	waitUntil(t, indexerWait, "vtxo without exit leaf", func(ctx context.Context) error {
+		resp, err := sender.Indexer().GetVtxos(
+			ctx, clientlib.WithScripts([]string{hex.EncodeToString(pkScript)}),
+			clientlib.WithSpendableOnly(),
+		)
+		if err != nil {
+			return err
+		}
+		if len(resp.Vtxos) != 1 {
+			return fmt.Errorf("have %d vtxo(s)", len(resp.Vtxos))
+		}
+		vtxo = resp.Vtxos[0]
+		return nil
+	})
+	require.Equal(t, res.Txid, vtxo.Txid)
+	require.Equal(t, amount, vtxo.Amount)
+
+	vtxo.Tapscripts = tapscripts
+	vtxo.SigningClosure = vtxoScript.Closures[0]
+	return vtxo
+}
+
+// waitForVtxoSpent blocks until the indexer reports the vtxo as spent and returns it.
+func waitForVtxoSpent(
+	t *testing.T, client wallet.Wallet, outpoint clientlib.Outpoint,
+) clientlib.Vtxo {
+	t.Helper()
+
+	var vtxo clientlib.Vtxo
+	what := fmt.Sprintf("vtxo %s to be spent", outpoint)
+	waitUntil(t, indexerWait, what, func(ctx context.Context) error {
+		resp, err := client.Indexer().GetVtxos(
+			ctx, clientlib.WithOutpoints([]clientlib.Outpoint{outpoint}),
+		)
+		if err != nil {
+			return err
+		}
+		if len(resp.Vtxos) != 1 {
+			return fmt.Errorf("have %d vtxo(s)", len(resp.Vtxos))
+		}
+		if !resp.Vtxos[0].Spent {
+			return fmt.Errorf("vtxo not spent yet")
+		}
+		vtxo = resp.Vtxos[0]
+		return nil
+	})
+	return vtxo
 }
 
 func settleVtxo(t *testing.T, ctx context.Context, client wallet.Wallet, offchainAddr string) string {

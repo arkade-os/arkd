@@ -211,6 +211,49 @@ func TestBatchSession(t *testing.T) {
 		require.Empty(t, bobBalance.OnchainBalance.LockedAmount)
 	})
 
+	// In this test Alice sends to Bob a vtxo locked by a script without exit leaf, and Bob
+	// refreshes it by joining a batch
+	t.Run("refresh vtxo without exit leaf", func(t *testing.T) {
+		ctx := t.Context()
+		alice := setupClientWallet(t)
+		bob := setupClientWallet(t)
+
+		faucetOffchain(t, alice, 0.00021)
+		vtxo := fundVtxoWithoutExitLeaf(t, alice, bob, 10000)
+
+		_, bobAddr, _, err := bob.Receive(ctx)
+		require.NoError(t, err)
+		cfg, err := bob.GetConfigData(ctx)
+		require.NoError(t, err)
+
+		wg := &sync.WaitGroup{}
+		wg.Add(1)
+		var incomingErr error
+		go func() {
+			_, incomingErr = notifyIncomingFunds(ctx, bob, bobAddr.Address)
+			wg.Done()
+		}()
+
+		res, err := batchSettleBounded(ctx, batchsession.SettleArgs{
+			Client:       bob.Client(),
+			ServerParams: *cfg,
+			SignTx:       bob.SignTransaction,
+			Vtxos:        []clientlib.Vtxo{vtxo},
+			ReceiverAddr: bobAddr.Address,
+		})
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		require.NotEmpty(t, res.CommitmentTxid)
+
+		wg.Wait()
+		require.NoError(t, incomingErr)
+
+		waitForOffchainBalance(t, bob, 1)
+
+		spentVtxo := waitForVtxoSpent(t, bob, vtxo.Outpoint)
+		require.Equal(t, res.CommitmentTxid, spentVtxo.SettledBy)
+	})
+
 	// In this test Alice redeems 2 notes and then tries to redeem them again to ensure
 	// they can be redeeemed only once
 	t.Run("redeem notes", func(t *testing.T) {
@@ -1262,6 +1305,61 @@ func TestCollaborativeExit(t *testing.T) {
 			bobBalance := waitForOnchainSpendable(t, bob, 21000)
 			require.NotNil(t, bobBalance)
 		})
+
+		// In this test Alice sends to Bob a vtxo locked by a script without exit leaf, and Bob
+		// spends it to his onchain address.
+		t.Run("vtxo without exit leaf", func(t *testing.T) {
+			for _, tc := range []struct {
+				name          string
+				fundingAmount uint64
+				amount        uint64
+			}{
+				{name: "with change", fundingAmount: 10000, amount: 5000},
+				{name: "without change", fundingAmount: 10000, amount: 10000},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					ctx := t.Context()
+					alice := setupClientWallet(t)
+					bob := setupClientWallet(t)
+
+					faucetOffchain(t, alice, 0.00021)
+					vtxo := fundVtxoWithoutExitLeaf(t, alice, bob, tc.fundingAmount)
+
+					bobOnchainAddr, bobOffchainAddr, _, err := bob.Receive(ctx)
+					require.NoError(t, err)
+					cfg, err := bob.GetConfigData(ctx)
+					require.NoError(t, err)
+
+					args := batchsession.CollaborativeExitArgs{
+						Client:       bob.Client(),
+						ServerParams: *cfg,
+						SignTx:       bob.SignTransaction,
+						Vtxos:        []clientlib.Vtxo{vtxo},
+						Receiver:     clientlib.Receiver{To: bobOnchainAddr, Amount: tc.amount},
+						ChangeAddr:   bobOffchainAddr.Address,
+					}
+					res, err := batchCollaborativeExitBounded(ctx, args)
+					require.NoError(t, err)
+					require.NotNil(t, res)
+					require.NotEmpty(t, res.CommitmentTxid)
+
+					bobBalance := waitForOnchainSpendable(t, bob, tc.amount)
+					require.NotNil(t, bobBalance)
+
+					spentVtxo := waitForVtxoSpent(t, bob, vtxo.Outpoint)
+					require.Equal(t, res.CommitmentTxid, spentVtxo.SettledBy)
+
+					if tc.amount < vtxo.Amount {
+						waitForOffchainBalance(t, bob, 1)
+					} else {
+						balance, err := bob.Balance(ctx)
+						require.NoError(t, err)
+						require.NotNil(t, balance)
+						require.Zero(t, int(balance.OffchainBalance.Total))
+					}
+				})
+			}
+		})
 	})
 
 	t.Run("invalid", func(t *testing.T) {
@@ -1374,6 +1472,56 @@ func TestOffchainTx(t *testing.T) {
 			uniqueVtxos[fmt.Sprintf("%s:%d", v.Txid, v.VOut)] = struct{}{}
 		}
 		require.Len(t, uniqueVtxos, len(bobVtxos))
+	})
+
+	// In this test Alice sends to Bob a vtxo locked by a script without exit leaf, and Bob
+	// spends it offchain to send all back to Alice
+	t.Run("spend vtxo without exit leaf", func(t *testing.T) {
+		ctx := t.Context()
+		alice := setupClientWallet(t)
+		bob := setupClientWallet(t)
+
+		faucetOffchain(t, alice, 0.00021)
+		vtxo := fundVtxoWithoutExitLeaf(t, alice, bob, 10000)
+
+		_, aliceAddr, _, err := alice.Receive(ctx)
+		require.NoError(t, err)
+		_, bobAddr, _, err := bob.Receive(ctx)
+		require.NoError(t, err)
+		cfg, err := bob.GetConfigData(ctx)
+		require.NoError(t, err)
+
+		wg := &sync.WaitGroup{}
+		wg.Add(1)
+		var incomingErr error
+		go func() {
+			_, incomingErr = notifyIncomingFunds(ctx, alice, aliceAddr.Address)
+			wg.Done()
+		}()
+
+		res, err := offchaintxSendBounded(ctx, offchaintx.SendArgs{
+			Client:       bob.Client(),
+			ServerParams: *cfg,
+			SignTx:       bob.SignTransaction,
+			Vtxos:        []clientlib.Vtxo{vtxo},
+			ChangeAddr:   bobAddr.Address,
+			Receivers:    []clientlib.Receiver{{To: aliceAddr.Address, Amount: vtxo.Amount}},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		require.NotEmpty(t, res.Txid)
+
+		wg.Wait()
+		require.NoError(t, incomingErr)
+
+		// Alice holds the change of the funding tx and the vtxo sent back by Bob
+		aliceVtxos := waitForSpendableVtxos(t, alice, 2)
+		require.True(t, slices.ContainsFunc(aliceVtxos, func(v clientlib.Vtxo) bool {
+			return v.Txid == res.Txid && v.Amount == vtxo.Amount
+		}))
+
+		spentVtxo := waitForVtxoSpent(t, bob, vtxo.Outpoint)
+		require.Equal(t, res.Txid, spentVtxo.ArkTxid)
 	})
 
 	// In this test Alice sends many times to Bob who then sends all back to Alice in a single

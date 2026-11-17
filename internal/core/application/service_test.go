@@ -870,12 +870,19 @@ func TestRegisterIntent(t *testing.T) {
 		for _, tc := range []struct {
 			name     string
 			unrolled bool
+			noExit   bool
 		}{
 			{name: "offchain input"},
 			{name: "onchain input", unrolled: true},
+			{name: "offchain input without exit leaf", noExit: true},
+			{name: "onchain input without exit leaf", unrolled: true, noExit: true},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				f := newCosignFixture(t)
+				var opts []cosignFixtureOption
+				if tc.noExit {
+					opts = append(opts, withoutExitLeaf())
+				}
+				f := newCosignFixture(t, opts...)
 				reg := f.registration(t)
 				vtxo := f.vtxo()
 				vtxo.Unrolled = tc.unrolled
@@ -1132,6 +1139,27 @@ func TestRegisterIntent(t *testing.T) {
 
 func TestSubmitOffchainTx(t *testing.T) {
 	t.Run("valid", func(t *testing.T) {
+		t.Run("without exit leaf", func(t *testing.T) {
+			for _, tc := range []struct {
+				name   string
+				cutoff time.Time
+			}{
+				{name: "created after csv cutoff"},
+				{name: "created before csv cutoff", cutoff: time.Now().Add(time.Hour)},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					tx := newTestOneShotTx(t, 1, func(c *conditionConfig) { c.noExit = true })
+					settings, err := tx.svc.cache.Settings().Get(t.Context())
+					require.NoError(t, err)
+					settings.VtxoNoCsvValidationCutoffDate = tc.cutoff
+					resp, appErr := tx.svc.SubmitOffchainTx(
+						t.Context(), tx.signedCheckpoints, tx.arkTx,
+					)
+					require.NoError(t, appErr)
+					requireOneShotFinalized(t, tx, resp)
+				})
+			}
+		})
 		// A tx submitted with the checkpoints already signed by the owner is finalized in the
 		// same call, so no second step is needed.
 		t.Run("one shot offchain tx", func(t *testing.T) {
@@ -2172,6 +2200,7 @@ type testOneShotTx struct {
 type conditionConfig struct {
 	condition []byte
 	witness   wire.TxWitness
+	noExit    bool
 }
 
 type oneShotOption func(*conditionConfig)
@@ -2219,6 +2248,9 @@ func newTestOneShotTx(t *testing.T, numInputs int, opts ...oneShotOption) testOn
 			MultisigClosure: script.MultisigClosure{PubKeys: []*btcec.PublicKey{ownerPrv.PubKey()}},
 		},
 	}}
+	if cfg.noExit {
+		vtxoScript.Closures = vtxoScript.Closures[:1]
+	}
 	tapKey, tapTree, err := vtxoScript.TapTree()
 	require.NoError(t, err)
 	tapscripts, err := vtxoScript.Encode()

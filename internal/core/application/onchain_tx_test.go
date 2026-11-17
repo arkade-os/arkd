@@ -1155,9 +1155,10 @@ type cosignFixture struct {
 	offchainTxs *cosignTestOffchainTxRepo
 
 	// owners are the cosigners of the forfeit leaf other than the signer, one by default.
-	owners    []*btcec.PrivateKey
-	signerKey *btcec.PrivateKey
-	exitDelay arklib.RelativeLocktime
+	owners     []*btcec.PrivateKey
+	signerKey  *btcec.PrivateKey
+	exitDelay  arklib.RelativeLocktime
+	noExitLeaf bool
 
 	vtxoScript  script.VtxoScript
 	tapscripts  []string
@@ -1183,6 +1184,11 @@ func withCosigners(n int) cosignFixtureOption {
 			f.owners = append(f.owners, key)
 		}
 	}
+}
+
+// withoutExitLeaf locks the utxo with the forfeit leaf only.
+func withoutExitLeaf() cosignFixtureOption {
+	return func(f *cosignFixture) { f.noExitLeaf = true }
 }
 
 func newCosignFixture(t *testing.T, opts ...cosignFixtureOption) *cosignFixture {
@@ -1212,6 +1218,9 @@ func newCosignFixture(t *testing.T, opts ...cosignFixtureOption) *cosignFixture 
 		},
 		&script.MultisigClosure{PubKeys: forfeitKeys},
 	}}
+	if f.noExitLeaf {
+		vtxoScript.Closures = vtxoScript.Closures[1:]
+	}
 	tapscripts, err := vtxoScript.Encode()
 	require.NoError(t, err)
 	tapKey, tapTree, err := vtxoScript.TapTree()
@@ -1230,7 +1239,10 @@ func newCosignFixture(t *testing.T, opts ...cosignFixtureOption) *cosignFixture 
 		}
 	}
 	forfeitLeaf := leafOf(vtxoScript.ForfeitClosures()[0])
-	exitLeaf := leafOf(vtxoScript.ExitClosures()[0])
+	var exitLeaf *psbt.TaprootTapLeafScript
+	if !f.noExitLeaf {
+		exitLeaf = leafOf(vtxoScript.ExitClosures()[0])
+	}
 
 	amount := uint64(100_000)
 	fundingTx := wire.NewMsgTx(2)
@@ -1276,6 +1288,7 @@ func newCosignFixture(t *testing.T, opts ...cosignFixtureOption) *cosignFixture 
 		owners:      f.owners,
 		signerKey:   signerKey,
 		exitDelay:   exitDelay,
+		noExitLeaf:  f.noExitLeaf,
 		vtxoScript:  vtxoScript,
 		tapscripts:  tapscripts,
 		pkScript:    pkScript,

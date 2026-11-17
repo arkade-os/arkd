@@ -865,12 +865,14 @@ func (s *service) SubmitOffchainTx(
 		// check always successful.
 		if time.Unix(vtxo.CreatedAt, 0).Before(vtxoNoCsvValidationCutoffDate) {
 			smallestExitDelay, err := vtxoScript.SmallestExitDelay()
-			if err != nil {
+			if err != nil && err != script.ErrNoExitLeaf {
 				return nil, errors.INVALID_VTXO_SCRIPT.New(
 					"failed to get smallest exit delay: %w", err,
 				).WithMetadata(errors.InvalidVtxoScriptMetadata{Tapscripts: taptree})
 			}
-			minAllowedExitDelay = *smallestExitDelay
+			if smallestExitDelay != nil {
+				minAllowedExitDelay = *smallestExitDelay
+			}
 		}
 
 		if err := validateVtxoScriptForSigners(
@@ -5312,51 +5314,55 @@ func validateBoardingInput(
 	}
 
 	exitDelay, err := vtxoScript.SmallestExitDelay()
-	if err != nil {
+	if err != nil && err != script.ErrNoExitLeaf {
 		return fmt.Errorf("failed to get exit delay: %s", err)
 	}
 
-	// Get the tip only if delays are configured in blocks.
-	var tip *ports.BlockTimestamp
-	if exitDelay.Type == arklib.LocktimeTypeBlock {
-		if tip, err = getTip(); err != nil {
-			return fmt.Errorf("failed to get chain tip: %w", err)
+	// Without an exit leaf every leaf needs the signer, so there is no CSV to check.
+	if exitDelay != nil {
+		// Get the tip only if delays are configured in blocks.
+		var tip *ports.BlockTimestamp
+		if exitDelay.Type == arklib.LocktimeTypeBlock {
+			if tip, err = getTip(); err != nil {
+				return fmt.Errorf("failed to get chain tip: %w", err)
+			}
 		}
-	}
 
-	// Ensure the CSV is far enough from expiring so the batch has time to finalize before the exit
-	// path becomes available.
-	expiresSoon, err := isExitDelayExpired(
-		funding.blockTimestamp, tip, *exitDelay, unrolledVtxoMinExpiryMargin, now,
-	)
-	if err != nil {
-		return err
-	}
-	if expiresSoon {
-		return fmt.Errorf(
-			"CSV of utxo %s expires too soon (within %s)",
-			input.String(), unrolledVtxoMinExpiryMargin,
-		)
-	}
-
-	// If the intent is registered using a exit path that contains CSV delay, we want to verify it
-	// by shifitng the current "now" in the future of the duration of the smallest exit delay.
-	// This way, any exit order guaranteed by the exit path is maintained at intent registration
-	if !input.locktimeDisabled {
-		remaining, err := locktimeTillExitDelay(
-			funding.blockTimestamp, tip, *input.locktime, *exitDelay, now,
+		// Ensure the CSV is far enough from expiring so the batch has time to finalize before the
+		// exit path becomes available.
+		expiresSoon, err := isExitDelayExpired(
+			funding.blockTimestamp, tip, *exitDelay, unrolledVtxoMinExpiryMargin, now,
 		)
 		if err != nil {
 			return err
 		}
-		if remaining > 0 {
-			unit := "seconds"
-			if input.locktime.Type == arklib.LocktimeTypeBlock {
-				unit = "blocks"
-			}
+		if expiresSoon {
 			return fmt.Errorf(
-				"vtxo script can be used for intent registration in %d %s", remaining, unit,
+				"CSV of utxo %s expires too soon (within %s)",
+				input.String(), unrolledVtxoMinExpiryMargin,
 			)
+		}
+
+		// If the intent is registered using a exit path that contains CSV delay, we want to
+		// verify it by shifitng the current "now" in the future of the duration of the smallest
+		// exit delay. This way, any exit order guaranteed by the exit path is maintained at
+		// intent registration
+		if !input.locktimeDisabled {
+			remaining, err := locktimeTillExitDelay(
+				funding.blockTimestamp, tip, *input.locktime, *exitDelay, now,
+			)
+			if err != nil {
+				return err
+			}
+			if remaining > 0 {
+				unit := "seconds"
+				if input.locktime.Type == arklib.LocktimeTypeBlock {
+					unit = "blocks"
+				}
+				return fmt.Errorf(
+					"vtxo script can be used for intent registration in %d %s", remaining, unit,
+				)
+			}
 		}
 	}
 
@@ -5422,7 +5428,7 @@ func (s *service) validateVtxoInput(
 	}
 
 	smallestExitDelay, err := vtxoScript.SmallestExitDelay()
-	if err != nil {
+	if err != nil && err != script.ErrNoExitLeaf {
 		return errors.INVALID_VTXO_SCRIPT.New("failed to get smallest exit delay: %w", err).
 			WithMetadata(errors.InvalidVtxoScriptMetadata{Tapscripts: tapscripts})
 	}
