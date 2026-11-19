@@ -624,3 +624,46 @@ func clonePacket(t *testing.T, p *psbt.Packet) *psbt.Packet {
 	require.NoError(t, err)
 	return clone
 }
+
+// An arkade leaf names the user, the signer and the key the signer derives
+// from the arkade script: arkd pretends the derived key signed, like the
+// signer's own, until the signer executes the script at finalization.
+func TestVerifyTapscriptSigsWithExtraSignerKeys(t *testing.T) {
+	signerKey, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+	arkadeKey, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+	closureKey, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+	builder := txbuilder.NewTxBuilder(
+		wallet, &staticSigner{pubkey: signerKey.PubKey()}, arklib.Bitcoin,
+	)
+	setup := buildVtxoSetup(t, closureKey, signerKey, []*btcec.PublicKey{
+		closureKey.PubKey(), signerKey.PubKey(), arkadeKey.PubKey(),
+	})
+	unsigned := buildTx(t, setup, nil)
+	signed := clonePacket(t, unsigned)
+	signed.Inputs[0].TaprootScriptSpendSig = []*psbt.TaprootScriptSpendSig{
+		makeVtxoSig(t, closureKey, signed, setup.leaf),
+	}
+
+	t.Run("vtxo", func(t *testing.T) {
+		_, _, err := builder.VerifyVtxoTapscriptSigs(encodeTx(t, signed), false)
+		require.ErrorContains(t, err, "missing 1 signatures")
+
+		ok, _, err := builder.VerifyVtxoTapscriptSigs(encodeTx(t, signed), false, arkadeKey.PubKey())
+		require.NoError(t, err)
+		require.True(t, ok)
+	})
+
+	t.Run("boarding", func(t *testing.T) {
+		_, err := builder.VerifyBoardingTapscriptSigs(encodeTx(t, signed), encodeTx(t, unsigned))
+		require.ErrorContains(t, err, "missing signature")
+
+		ins, err := builder.VerifyBoardingTapscriptSigs(
+			encodeTx(t, signed), encodeTx(t, unsigned), arkadeKey.PubKey(),
+		)
+		require.NoError(t, err)
+		require.Len(t, ins, 1)
+	})
+}

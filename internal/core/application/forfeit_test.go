@@ -23,46 +23,10 @@ import (
 func TestForfeitTxs(t *testing.T) {
 	ctx := t.Context()
 
-	t.Run("sign at collection time", func(t *testing.T) {
-		// The user-signed forfeit tx submitted at collection time.
-		userSigned, operatorSigned := signedForfeitPsbt(t, nil)
-		wantPtx, err := psbt.NewFromRawBytes(strings.NewReader(operatorSigned), true)
-		require.NoError(t, err)
-		wantTxid := wantPtx.UnsignedTx.TxID()
-
-		t.Run("signs each forfeit tx via the operator signer", func(t *testing.T) {
-			signer := &fakeForfeitSigner{returnTx: operatorSigned}
-			s := &service{signer: signer, wallet: &fakeForfeitWallet{}}
-
-			got, err := s.signForfeitTxs(ctx, []string{userSigned})
-
-			require.NoError(t, err)
-			require.Equal(t, 1, signer.calls, "signer must be invoked once per forfeit tx")
-			require.Equal(t, userSigned, signer.lastTx, "signer must receive the user-signed tx")
-			require.Len(t, got, 1)
-			require.Equal(t, operatorSigned, got[0].Tx, "stored tx must be the operator-signed tx")
-			require.Equal(t, wantTxid, got[0].Txid, "txid must come from the signed psbt")
-		})
-
-		t.Run("signs every forfeit tx in the batch", func(t *testing.T) {
-			signer := &fakeForfeitSigner{returnTx: operatorSigned}
-			s := &service{signer: signer, wallet: &fakeForfeitWallet{}}
-
-			got, err := s.signForfeitTxs(ctx, []string{userSigned, userSigned, userSigned})
-
-			require.NoError(t, err)
-			require.Equal(t, 3, signer.calls)
-			require.Len(t, got, 3)
-		})
-
-		t.Run("returns error when the signer fails", func(t *testing.T) {
-			signer := &fakeForfeitSigner{err: errors.New("signer unavailable")}
-			s := &service{signer: signer, wallet: &fakeForfeitWallet{}}
-
-			_, err := s.signForfeitTxs(ctx, []string{userSigned})
-
-			require.Error(t, err)
-		})
+	t.Run("sign connectors at finalization", func(t *testing.T) {
+		// Batch finalization signs the vtxo inputs before the wallet signs the connectors.
+		// Vtxo signing is covered by the signer service's TestSignBatchFinalization.
+		_, operatorSigned := signedForfeitPsbt(t, nil)
 
 		t.Run("signs the connector via the wallet, scoped to it", func(t *testing.T) {
 			internalKey, err := btcec.NewPrivateKey()
@@ -79,11 +43,10 @@ func TestForfeitTxs(t *testing.T) {
 					},
 				}
 			})
-			signer := &fakeForfeitSigner{returnTx: vtxoSigned}
 			wallet := &fakeForfeitWallet{returnTx: operatorSigned}
-			s := &service{signer: signer, wallet: wallet}
+			s := &service{wallet: wallet}
 
-			got, err := s.signForfeitTxs(ctx, []string{userSigned})
+			got, err := s.signForfeitConnectors(ctx, []string{vtxoSigned})
 
 			require.NoError(t, err)
 			require.Equal(t, 1, wallet.calls)
@@ -93,23 +56,19 @@ func TestForfeitTxs(t *testing.T) {
 		})
 
 		t.Run("returns error when the wallet fails", func(t *testing.T) {
-			signer := &fakeForfeitSigner{returnTx: operatorSigned}
 			wallet := &fakeForfeitWallet{err: errors.New("wallet locked")}
-			s := &service{signer: signer, wallet: wallet}
+			s := &service{wallet: wallet}
 
-			_, err := s.signForfeitTxs(ctx, []string{userSigned})
+			_, err := s.signForfeitConnectors(ctx, []string{operatorSigned})
 
 			require.Error(t, err)
 		})
 
 		t.Run("rejects a poisoned connector signature", func(t *testing.T) {
 			root := txscript.NewBaseTapLeaf([]byte{txscript.OP_TRUE}).TapHash()
-			userSigned, operatorSigned := signedForfeitPsbt(t, root[:])
-			s := &service{
-				signer: &fakeForfeitSigner{returnTx: operatorSigned},
-				wallet: &fakeForfeitWallet{},
-			}
-			got, err := s.signForfeitTxs(ctx, []string{userSigned})
+			_, operatorSigned := signedForfeitPsbt(t, root[:])
+			s := &service{wallet: &fakeForfeitWallet{}}
+			got, err := s.signForfeitConnectors(ctx, []string{operatorSigned})
 			require.ErrorContains(t, err, "signed forfeit tx is not ready to broadcast")
 			require.Nil(t, got)
 		})
@@ -120,11 +79,8 @@ func TestForfeitTxs(t *testing.T) {
 			p.Inputs[1].TaprootKeySpendSig = nil
 			missingSig, err := p.B64Encode()
 			require.NoError(t, err)
-			s := &service{
-				signer: &fakeForfeitSigner{returnTx: missingSig},
-				wallet: &fakeForfeitWallet{},
-			}
-			got, err := s.signForfeitTxs(ctx, []string{userSigned})
+			s := &service{wallet: &fakeForfeitWallet{}}
+			got, err := s.signForfeitConnectors(ctx, []string{missingSig})
 			require.ErrorContains(t, err, "signed forfeit tx is not ready to broadcast")
 			require.Nil(t, got)
 		})
@@ -233,34 +189,14 @@ type failingForfeitBuilder struct {
 	calls atomic.Int32
 }
 
-func (b *failingForfeitBuilder) VerifyVtxoTapscriptSigs(string, bool) (bool, *psbt.Packet, error) {
+func (b *failingForfeitBuilder) VerifyVtxoTapscriptSigs(
+	string, bool, ...*btcec.PublicKey,
+) (bool, *psbt.Packet, error) {
 	b.calls.Add(1)
 	return false, nil, b.err
 }
 
 const txscriptOpTrue = 0x51
-
-// fakeForfeitSigner is a minimal ports.SignerService double: it records calls to
-// SignTransaction and returns a canned signed tx (or error). Other
-// SignerService methods are inherited from the embedded interface and unused.
-type fakeForfeitSigner struct {
-	ports.SignerService
-	returnTx string
-	err      error
-	calls    int
-	lastTx   string
-}
-
-func (f *fakeForfeitSigner) SignTransaction(
-	_ context.Context, partialTx string, _ []int,
-) (string, error) {
-	f.calls++
-	f.lastTx = partialTx
-	if f.err != nil {
-		return "", f.err
-	}
-	return f.returnTx, nil
-}
 
 // fakeForfeitWallet echoes the input tx when returnTx is empty.
 type fakeForfeitWallet struct {

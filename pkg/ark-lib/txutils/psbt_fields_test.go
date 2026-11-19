@@ -1,6 +1,8 @@
 package txutils_test
 
 import (
+	"bytes"
+	"strings"
 	"testing"
 
 	common "github.com/arkade-os/arkd/pkg/ark-lib"
@@ -154,6 +156,55 @@ func TestPsbtCustomUnknownFields(t *testing.T) {
 
 			// Clear the unknowns for next test case
 			ptx.Inputs[0].Unknowns = nil
+		}
+	})
+
+	t.Run("arkade tweaks", func(t *testing.T) {
+		hash := func(b byte) []byte { return bytes.Repeat([]byte{b}, 32) }
+
+		testCases := [][][]byte{
+			{hash(0x01)},
+			{hash(0x01), hash(0x02), hash(0x03)},
+		}
+
+		for _, hashes := range testCases {
+			ptx := newSingleInputPsbt(t)
+			err := txutils.SetArkPsbtField(ptx, 0, txutils.ArkadeTweakField, hashes)
+			require.NoError(t, err)
+
+			// Hashes must survive the re-encode arkd performs on stored txs
+			b64, err := ptx.B64Encode()
+			require.NoError(t, err)
+			ptx, err = psbt.NewFromRawBytes(strings.NewReader(b64), true)
+			require.NoError(t, err)
+
+			fields, err := txutils.GetArkPsbtFields(ptx, 0, txutils.ArkadeTweakField)
+			require.NoError(t, err)
+			require.Len(t, fields, 1)
+			require.Equal(t, hashes, fields[0])
+		}
+
+		// Only 32-byte hashes are packed, so the value length pins the count
+		tooMany := make([][]byte, 0, 17)
+		for i := range 17 {
+			tooMany = append(tooMany, hash(byte(i)))
+		}
+		for _, hashes := range [][][]byte{
+			nil, {hash(0x01)[:31]}, {append(hash(0x01), 0x01)}, tooMany,
+		} {
+			err := txutils.SetArkPsbtField(
+				newSingleInputPsbt(t), 0, txutils.ArkadeTweakField, hashes,
+			)
+			require.Error(t, err)
+		}
+		for _, value := range [][]byte{
+			nil, append(hash(0x01), 0x01), bytes.Repeat(hash(0x01), 17),
+		} {
+			ptx := newSingleInputPsbt(t, &psbt.Unknown{
+				Key: withKeyType("arkadetweak"), Value: value,
+			})
+			_, err := txutils.GetArkPsbtFields(ptx, 0, txutils.ArkadeTweakField)
+			require.ErrorContains(t, err, "invalid arkade tweak field length")
 		}
 	})
 }

@@ -46,7 +46,7 @@ func ForfeitTxReadyToBroadcast(ptx *psbt.Packet) bool {
 		}
 
 		// script path (the vtxo): one sig per pubkey the leaf closure commits to
-		pubkeys, err := forfeitLeafPubkeys(in.TaprootLeafScript[0].Script)
+		pubkeys, err := ForfeitLeafPubkeys(in.TaprootLeafScript[0].Script)
 		if err != nil || len(pubkeys) <= 0 {
 			return false
 		}
@@ -93,21 +93,16 @@ func ForfeitTxCarriesOperatorSignature(ptx *psbt.Packet, operatorXOnlyKeys [][]b
 	return false
 }
 
-// forfeitLeafPubkeys returns the pubkeys the forfeit leaf closure requires a
+// ForfeitLeafPubkeys returns the pubkeys the forfeit leaf closure requires a
 // signature from. Forfeit closures are always multisig.
-func forfeitLeafPubkeys(leafScript []byte) ([]*btcec.PublicKey, error) {
+func ForfeitLeafPubkeys(leafScript []byte) ([]*btcec.PublicKey, error) {
 	closure, err := script.DecodeClosure(leafScript)
 	if err != nil {
 		return nil, err
 	}
-
-	switch c := closure.(type) {
-	case *script.MultisigClosure:
-		return c.PubKeys, nil
-	case *script.CLTVMultisigClosure:
-		return c.PubKeys, nil
-	case *script.ConditionMultisigClosure:
-		return c.PubKeys, nil
+	switch closure.(type) {
+	case *script.MultisigClosure, *script.CLTVMultisigClosure, *script.ConditionMultisigClosure:
+		return script.ClosureKeys(closure), nil
 	}
 	return nil, fmt.Errorf("unexpected forfeit closure type %T", closure)
 }

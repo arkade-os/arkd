@@ -17,6 +17,7 @@ import (
 	arkscript "github.com/arkade-os/arkd/pkg/ark-lib/script"
 	arktree "github.com/arkade-os/arkd/pkg/ark-lib/tree"
 	"github.com/arkade-os/arkd/pkg/ark-lib/txutils"
+	"github.com/arkade-os/emulator/pkg/arkade"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
 	"github.com/btcsuite/btcd/chainhash/v2"
@@ -37,8 +38,14 @@ var (
 )
 
 func TestHashOutpoints(t *testing.T) {
-	opA := Outpoint{Txid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", VOut: 0}
-	opB := Outpoint{Txid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", VOut: 1}
+	opA := Outpoint{
+		Txid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		VOut: 0,
+	}
+	opB := Outpoint{
+		Txid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		VOut: 1,
+	}
 
 	t.Run("valid", func(t *testing.T) {
 		tests := []struct {
@@ -354,7 +361,13 @@ func TestGetVirtualTxsByIntent(t *testing.T) {
 		require.NoError(t, err)
 
 		const vtxoAmount = int64(21000)
-		validIntent, vtxoTaprootKey := buildTestIntent(t, testVtxoTxid, testVtxoVout, vtxoKey, vtxoAmount)
+		validIntent, vtxoTaprootKey := buildTestIntent(
+			t,
+			testVtxoTxid,
+			testVtxoVout,
+			vtxoKey,
+			vtxoAmount,
+		)
 		validVtxo := domain.Vtxo{
 			Outpoint:           domain.Outpoint{Txid: testVtxoTxid, VOut: testVtxoVout},
 			Amount:             uint64(vtxoAmount),
@@ -490,11 +503,15 @@ func TestGetVirtualTxsByIntent(t *testing.T) {
 					wrongKey, _ := btcec.NewPrivateKey()
 					// vtxo has a different pubkey → P2TR script won't match the intent's pkScript
 					vtxos.On("GetVtxos", mock.Anything, mock.Anything).
-						Return([]domain.Vtxo{{
-							Outpoint: domain.Outpoint{Txid: testVtxoTxid, VOut: testVtxoVout},
-							Amount:   uint64(vtxoAmount),
-							PubKey:   hex.EncodeToString(schnorr.SerializePubKey(wrongKey.PubKey())),
-						}}, nil)
+						Return([]domain.Vtxo{
+							{
+								Outpoint: domain.Outpoint{Txid: testVtxoTxid, VOut: testVtxoVout},
+								Amount:   uint64(vtxoAmount),
+								PubKey: hex.EncodeToString(
+									schnorr.SerializePubKey(wrongKey.PubKey()),
+								),
+							},
+						}, nil)
 				},
 				errContains: "got witness utxo script",
 			},
@@ -552,7 +569,11 @@ func TestGetVtxoChain(t *testing.T) {
 
 			// Build chain first to collect allOutpoints.
 			// allOutpoints includes vtxoOutpoint and the tree tx outpoints.
-			_, allOutpoints, _, err := indexer.walkVtxoChain(t.Context(), []domain.Outpoint{vtxoOutpoint}, math.MaxInt32)
+			_, allOutpoints, _, err := indexer.walkVtxoChain(
+				t.Context(),
+				[]domain.Outpoint{vtxoOutpoint},
+				math.MaxInt32,
+			)
 			require.NoError(t, err)
 
 			// Verify allOutpoints covers both the vtxo and the root tree tx.
@@ -607,7 +628,11 @@ func TestGetVtxoChain(t *testing.T) {
 
 			indexer := newTestIndexer(t, privkey, exposurePrivate, nil, vtxos, nil, offchainRepo)
 
-			chain, _, _, err := indexer.walkVtxoChain(t.Context(), []domain.Outpoint{vtxoOutpoint}, 1000)
+			chain, _, _, err := indexer.walkVtxoChain(
+				t.Context(),
+				[]domain.Outpoint{vtxoOutpoint},
+				1000,
+			)
 			require.NoError(t, err)
 			require.NotEmpty(t, chain)
 
@@ -641,7 +666,11 @@ func TestGetVtxoChain(t *testing.T) {
 
 			indexer := newTestIndexer(t, privkey, exposurePrivate, nil, vtxos, nil, offchainRepo)
 
-			chain, _, _, err := indexer.walkVtxoChain(t.Context(), []domain.Outpoint{vtxoOutpoint}, 1000)
+			chain, _, _, err := indexer.walkVtxoChain(
+				t.Context(),
+				[]domain.Outpoint{vtxoOutpoint},
+				1000,
+			)
 			require.NoError(t, err)
 			require.NotEmpty(t, chain)
 
@@ -848,8 +877,13 @@ func TestGetVtxoChainByIntent(t *testing.T) {
 							{Hash: *vtxoHash2, Index: 0},
 						},
 						[]*wire.TxOut{{Value: 1000, PkScript: []byte{txscript.OP_TRUE}}},
-						2, 0,
-						[]uint32{wire.MaxTxInSequenceNum, wire.MaxTxInSequenceNum, wire.MaxTxInSequenceNum},
+						2,
+						0,
+						[]uint32{
+							wire.MaxTxInSequenceNum,
+							wire.MaxTxInSequenceNum,
+							wire.MaxTxInSequenceNum,
+						},
 					)
 					require.NoError(t, err)
 					b64, err := ptx.B64Encode()
@@ -874,6 +908,82 @@ func TestGetVtxoChainByIntent(t *testing.T) {
 
 				vtxos.AssertExpectations(t)
 				wallet.AssertExpectations(t)
+			})
+		}
+	})
+}
+
+func TestValidateIntent(t *testing.T) {
+	const message = "arkade indexer intent"
+	operatorKey, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+	clientKey, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+	arkadeScript := []byte{txscript.OP_TRUE}
+
+	t.Run("valid", func(t *testing.T) {
+		t.Run("owner signed arkade proof", func(t *testing.T) {
+			proof := arkadeIntentProof(
+				t, message, operatorKey, clientKey, arkadeScript, true, true,
+			)
+			encodedProof, err := proof.B64Encode()
+			require.NoError(t, err)
+			outpoint := proof.GetOutpoints()[0]
+			vtxo := domain.Vtxo{
+				Outpoint: domain.Outpoint{Txid: outpoint.Hash.String(), VOut: outpoint.Index},
+				Amount:   uint64(proof.Inputs[1].WitnessUtxo.Value),
+				PubKey:   hex.EncodeToString(proof.Inputs[1].WitnessUtxo.PkScript[2:]),
+			}
+			vtxos := &mockedVtxoRepo{}
+			vtxos.On("GetVtxos", mock.Anything, []domain.Outpoint{vtxo.Outpoint}).
+				Return([]domain.Vtxo{vtxo}, nil).Once()
+			indexer := newTestIndexer(t, operatorKey, exposurePrivate, nil, vtxos, nil)
+			indexer.signerPubkey = operatorKey.PubKey()
+
+			require.NoError(t, indexer.validateIntent(t.Context(), Intent{
+				Proof: encodedProof, Message: message,
+			}))
+			vtxos.AssertExpectations(t)
+		})
+	})
+
+	t.Run("invalid", func(t *testing.T) {
+		tests := []struct {
+			name        string
+			clientSigns bool
+			withPacket  bool
+			missingKey  *btcec.PublicKey
+		}{
+			{
+				name:       "missing owner signature",
+				withPacket: true,
+				missingKey: clientKey.PubKey(),
+			},
+			{
+				name:        "missing emulator packet",
+				clientSigns: true,
+				missingKey: arkade.ComputeArkadeScriptPublicKey(
+					operatorKey.PubKey(), arkade.ArkadeScriptHash(arkadeScript),
+				),
+			},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				proof := arkadeIntentProof(
+					t, message, operatorKey, clientKey, arkadeScript, tc.clientSigns, tc.withPacket,
+				)
+				encodedProof, err := proof.B64Encode()
+				require.NoError(t, err)
+				if !tc.clientSigns {
+					encodedProof = signProof(t, encodedProof, operatorKey)
+				}
+				indexer := newTestIndexer(t, operatorKey, exposurePrivate, nil, nil, nil)
+				indexer.signerPubkey = operatorKey.PubKey()
+
+				err = indexer.validateIntent(t.Context(), Intent{Proof: encodedProof, Message: message})
+				require.ErrorContains(t, err, fmt.Sprintf(
+					"missing signature for %x", schnorr.SerializePubKey(tc.missingKey),
+				))
 			})
 		}
 	})
@@ -933,9 +1043,59 @@ func TestStripSignerSignatures(t *testing.T) {
 		return ptx.Inputs[0].TaprootKeySpendSig
 	}
 
+	// buildLeafTx is buildOffchainTx with input 0 spending through the multisig
+	// leaf of keys.
+	buildLeafTx := func(
+		t *testing.T, keys []*btcec.PublicKey, sigs []*psbt.TaprootScriptSpendSig,
+	) string {
+		t.Helper()
+		closure := &arkscript.MultisigClosure{PubKeys: keys}
+		vtxoScript := arkscript.TapscriptsVtxoScript{Closures: []arkscript.Closure{closure}}
+		ptx, err := psbt.NewFromRawBytes(strings.NewReader(buildOffchainTx(t, sigs)), true)
+		require.NoError(t, err)
+		ptx.Inputs[0].TaprootLeafScript = []*psbt.TaprootTapLeafScript{
+			tapLeafOf(t, vtxoScript, closure),
+		}
+		b64, err := ptx.B64Encode()
+		require.NoError(t, err)
+		return b64
+	}
+	sigBy := func(key *btcec.PublicKey) *psbt.TaprootScriptSpendSig {
+		return &psbt.TaprootScriptSpendSig{
+			XOnlyPubKey: schnorr.SerializePubKey(key),
+			LeafHash:    make([]byte, 32),
+			Signature:   make([]byte, 64),
+		}
+	}
+
 	indexer := &indexerService{signerPubkey: signerKey.PubKey()}
 
 	t.Run("valid", func(t *testing.T) {
+		// the tweaked key is the operator's, only the emulator packet would tell
+		// it apart from the owner's
+		t.Run("strips every sig of a leaf naming the signer only tweaked", func(t *testing.T) {
+			tweaked := arkade.ComputeArkadeScriptPublicKey(
+				signerKey.PubKey(), arkade.ArkadeScriptHash([]byte{txscript.OP_TRUE}),
+			)
+			txs := []string{buildLeafTx(
+				t, []*btcec.PublicKey{otherKey.PubKey(), tweaked},
+				[]*psbt.TaprootScriptSpendSig{sigBy(otherKey.PubKey()), sigBy(tweaked)},
+			)}
+			require.NoError(t, indexer.stripSignerSignatures(txs))
+			require.Empty(t, sigsFrom(t, txs[0]))
+		})
+
+		t.Run("keeps the other sigs of a leaf naming the plain signer", func(t *testing.T) {
+			txs := []string{buildLeafTx(
+				t, []*btcec.PublicKey{otherKey.PubKey(), signerKey.PubKey()},
+				[]*psbt.TaprootScriptSpendSig{sigBy(otherKey.PubKey()), sigBy(signerKey.PubKey())},
+			)}
+			require.NoError(t, indexer.stripSignerSignatures(txs))
+			sigs := sigsFrom(t, txs[0])
+			require.Len(t, sigs, 1)
+			require.Equal(t, otherXOnly, sigs[0].XOnlyPubKey)
+		})
+
 		t.Run("empty slice is a no-op", func(t *testing.T) {
 			txs := []string{}
 			require.NoError(t, indexer.stripSignerSignatures(txs))

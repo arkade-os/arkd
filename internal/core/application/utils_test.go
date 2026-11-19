@@ -10,10 +10,12 @@ import (
 	arklib "github.com/arkade-os/arkd/pkg/ark-lib"
 	"github.com/arkade-os/arkd/pkg/ark-lib/script"
 	"github.com/arkade-os/arkd/pkg/ark-lib/tree"
+	"github.com/arkade-os/emulator/pkg/arkade"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/psbt/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/stretchr/testify/require"
 )
@@ -48,7 +50,10 @@ func TestGetNewVtxosFromRound(t *testing.T) {
 				CommitmentTxid:     "test-commitment-txid",
 				VtxoTreeExpiration: 3600,
 				EndingTimestamp:    1700000000,
-				Stage:              domain.Stage{Code: int(domain.RoundFinalizationStage), Ended: true},
+				Stage: domain.Stage{
+					Code:  int(domain.RoundFinalizationStage),
+					Ended: true,
+				},
 				VtxoTree: tree.FlatTxTree{
 					{Txid: "leaf-tx-id", Tx: multiOutputLeaf, Children: nil},
 				},
@@ -82,7 +87,10 @@ func TestGetNewVtxosFromRound(t *testing.T) {
 				CommitmentTxid:     "single-output-commitment",
 				VtxoTreeExpiration: 7200,
 				EndingTimestamp:    1700000000,
-				Stage:              domain.Stage{Code: int(domain.RoundFinalizationStage), Ended: true},
+				Stage: domain.Stage{
+					Code:  int(domain.RoundFinalizationStage),
+					Ended: true,
+				},
 				VtxoTree: tree.FlatTxTree{
 					{Txid: "single-leaf", Tx: singleOutputLeaf, Children: nil},
 				},
@@ -249,88 +257,6 @@ func TestDecodeTx(t *testing.T) {
 	})
 }
 
-func TestAcceptedSignerPubkeys(t *testing.T) {
-	currentKey, err := btcec.NewPrivateKey()
-	require.NoError(t, err)
-	current := currentKey.PubKey()
-
-	deprecatedKey, err := btcec.NewPrivateKey()
-	require.NoError(t, err)
-	deprecated := deprecatedKey.PubKey()
-
-	otherKey, err := btcec.NewPrivateKey()
-	require.NoError(t, err)
-	other := otherKey.PubKey()
-
-	now := time.Now()
-
-	t.Run("valid", func(t *testing.T) {
-		validFixtures := []struct {
-			name           string
-			deprecatedKeys []ports.DeprecatedSignerPubkey
-			expected       []*btcec.PublicKey
-		}{
-			{
-				name:           "no deprecated keys",
-				deprecatedKeys: nil,
-				expected:       []*btcec.PublicKey{current},
-			},
-			{
-				name: "no cutoff date",
-				deprecatedKeys: []ports.DeprecatedSignerPubkey{
-					{PubKey: deprecated},
-				},
-				expected: []*btcec.PublicKey{current, deprecated},
-			},
-			{
-				name: "cutoff date in the future",
-				deprecatedKeys: []ports.DeprecatedSignerPubkey{
-					{PubKey: deprecated, CutoffDate: now.Add(time.Hour)},
-				},
-				expected: []*btcec.PublicKey{current, deprecated},
-			},
-		}
-
-		for _, fixture := range validFixtures {
-			t.Run(fixture.name, func(t *testing.T) {
-				pubkeys := acceptedSignerPubkeys(current, fixture.deprecatedKeys, now)
-				require.Equal(t, fixture.expected, pubkeys)
-			})
-		}
-	})
-
-	t.Run("invalid", func(t *testing.T) {
-		invalidFixtures := []struct {
-			name           string
-			deprecatedKeys []ports.DeprecatedSignerPubkey
-			expected       []*btcec.PublicKey
-		}{
-			{
-				name: "cutoff date in the past",
-				deprecatedKeys: []ports.DeprecatedSignerPubkey{
-					{PubKey: deprecated, CutoffDate: now.Add(-time.Hour)},
-				},
-				expected: []*btcec.PublicKey{current},
-			},
-			{
-				name: "mixed cutoff dates",
-				deprecatedKeys: []ports.DeprecatedSignerPubkey{
-					{PubKey: deprecated, CutoffDate: now.Add(-time.Hour)},
-					{PubKey: other, CutoffDate: now.Add(time.Hour)},
-				},
-				expected: []*btcec.PublicKey{current, other},
-			},
-		}
-
-		for _, fixture := range invalidFixtures {
-			t.Run(fixture.name, func(t *testing.T) {
-				pubkeys := acceptedSignerPubkeys(current, fixture.deprecatedKeys, now)
-				require.Equal(t, fixture.expected, pubkeys)
-			})
-		}
-	})
-}
-
 func TestValidateVtxoScriptForSigners(t *testing.T) {
 	currentKey, err := btcec.NewPrivateKey()
 	require.NoError(t, err)
@@ -382,11 +308,24 @@ func TestValidateVtxoScriptForSigners(t *testing.T) {
 		pastCutoff := now.Add(-time.Hour)
 		invalidFixtures := []struct {
 			name           string
+			vtxoScript     *script.TapscriptsVtxoScript
 			deprecatedKeys []ports.DeprecatedSignerPubkey
 			errorSubstr    string
 		}{
 			{
-				name: "deprecated key past cutoff",
+				name:       "deprecated key past cutoff",
+				vtxoScript: deprecatedKeyScript,
+				deprecatedKeys: []ports.DeprecatedSignerPubkey{
+					{PubKey: deprecated, CutoffDate: pastCutoff},
+				},
+				errorSubstr: fmt.Sprintf(
+					"%x is a deprecated key since %s",
+					deprecated.SerializeCompressed(), pastCutoff.Format(time.RFC3339),
+				),
+			},
+			{
+				name:       "current plain key and deprecated plain key past cutoff",
+				vtxoScript: script.NewDefaultVtxoScript(deprecated, current, exitDelay),
 				deprecatedKeys: []ports.DeprecatedSignerPubkey{
 					{PubKey: deprecated, CutoffDate: pastCutoff},
 				},
@@ -397,6 +336,7 @@ func TestValidateVtxoScriptForSigners(t *testing.T) {
 			},
 			{
 				name:           "unknown signer key",
+				vtxoScript:     deprecatedKeyScript,
 				deprecatedKeys: nil,
 				errorSubstr:    "signer pubkey not found",
 			},
@@ -405,15 +345,132 @@ func TestValidateVtxoScriptForSigners(t *testing.T) {
 		for _, fixture := range invalidFixtures {
 			t.Run(fixture.name, func(t *testing.T) {
 				err := validateVtxoScriptForSigners(
-					deprecatedKeyScript, current, fixture.deprecatedKeys, now, exitDelay, false,
+					fixture.vtxoScript, current, fixture.deprecatedKeys, now, exitDelay, false,
 				)
 				require.Error(t, err)
 				require.Contains(t, err.Error(), fixture.errorSubstr)
 			})
 		}
 	})
-}
+	t.Run("arkade leaf", func(t *testing.T) {
+		hash := arkade.ArkadeScriptHash([]byte{txscript.OP_TRUE})
+		otherHash := arkade.ArkadeScriptHash([]byte{txscript.OP_FALSE})
+		currentTweaked := arkade.ComputeArkadeScriptPublicKey(current, hash)
+		deprecatedTweaked := arkade.ComputeArkadeScriptPublicKey(deprecated, hash)
+		// owner + signer tweaked by the script, without the plain signer key
+		singleSig := func(signer *btcec.PublicKey) *script.TapscriptsVtxoScript {
+			return &script.TapscriptsVtxoScript{Closures: []script.Closure{
+				&script.MultisigClosure{PubKeys: []*btcec.PublicKey{
+					owner, arkade.ComputeArkadeScriptPublicKey(signer, hash),
+				}},
+				&script.CSVMultisigClosure{
+					MultisigClosure: script.MultisigClosure{PubKeys: []*btcec.PublicKey{owner}},
+					Locktime:        exitDelay,
+				},
+			}}
+		}
+		withinCutoff := []ports.DeprecatedSignerPubkey{
+			{PubKey: deprecated, CutoffDate: now.Add(time.Hour)},
+		}
+		pastCutoff := []ports.DeprecatedSignerPubkey{
+			{PubKey: deprecated, CutoffDate: now.Add(-time.Hour)},
+		}
 
+		t.Run("valid", func(t *testing.T) {
+			validFixtures := []struct {
+				name       string
+				vtxoScript *script.TapscriptsVtxoScript
+				deprecated []ports.DeprecatedSignerPubkey
+				hashes     [][]byte
+			}{
+				{
+					name:       "current key tweaked",
+					vtxoScript: singleSig(current),
+					hashes:     [][]byte{otherHash, hash},
+				},
+				{
+					name:       "deprecated key within cutoff tweaked",
+					vtxoScript: singleSig(deprecated),
+					deprecated: withinCutoff,
+					hashes:     [][]byte{hash},
+				},
+			}
+
+			for _, fixture := range validFixtures {
+				t.Run(fixture.name, func(t *testing.T) {
+					err := validateVtxoScriptForSigners(
+						fixture.vtxoScript, current, fixture.deprecated, now, exitDelay,
+						false, fixture.hashes...,
+					)
+					require.NoError(t, err)
+				})
+			}
+		})
+
+		t.Run("invalid", func(t *testing.T) {
+			invalidFixtures := []struct {
+				name        string
+				vtxoScript  *script.TapscriptsVtxoScript
+				deprecated  []ports.DeprecatedSignerPubkey
+				hashes      [][]byte
+				errorSubstr string
+			}{
+				{
+					name:        "script not in the packet",
+					vtxoScript:  singleSig(current),
+					errorSubstr: "signer pubkey not found",
+				},
+				{
+					name:        "another script in the packet",
+					vtxoScript:  singleSig(current),
+					hashes:      [][]byte{otherHash},
+					errorSubstr: "signer pubkey not found",
+				},
+				{
+					name:        "deprecated key past cutoff tweaked",
+					vtxoScript:  singleSig(deprecated),
+					deprecated:  pastCutoff,
+					hashes:      [][]byte{hash},
+					errorSubstr: "is a deprecated key since",
+				},
+				{
+					name: "current plain key and deprecated tweaked key past cutoff",
+					vtxoScript: script.NewDefaultVtxoScript(
+						deprecatedTweaked, current, exitDelay,
+					),
+					deprecated:  pastCutoff,
+					hashes:      [][]byte{hash},
+					errorSubstr: "is a deprecated key since",
+				},
+				{
+					name: "current tweaked key and deprecated tweaked key past cutoff",
+					vtxoScript: script.NewDefaultVtxoScript(
+						deprecatedTweaked, currentTweaked, exitDelay,
+					),
+					deprecated:  pastCutoff,
+					hashes:      [][]byte{hash},
+					errorSubstr: "is a deprecated key since",
+				},
+				{
+					name:        "unknown key tweaked",
+					vtxoScript:  singleSig(owner),
+					hashes:      [][]byte{hash},
+					errorSubstr: "signer pubkey not found",
+				},
+			}
+
+			for _, fixture := range invalidFixtures {
+				t.Run(fixture.name, func(t *testing.T) {
+					err := validateVtxoScriptForSigners(
+						fixture.vtxoScript, current, fixture.deprecated, now, exitDelay,
+						false, fixture.hashes...,
+					)
+					require.ErrorContains(t, err, fixture.errorSubstr)
+				})
+			}
+		})
+	})
+}
 func newTestTx(inputs []wire.OutPoint, scripts [][]byte) *wire.MsgTx {
 	tx := wire.NewMsgTx(2)
 	for _, in := range inputs {

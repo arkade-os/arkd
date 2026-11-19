@@ -1463,7 +1463,11 @@ func TestParseVtxoScript(t *testing.T) {
 
 			tapkey, _, err := vtxoScript.TapTree()
 			require.NoError(t, err)
-			require.Equal(t, fixture.TaprootKey, hex.EncodeToString(schnorr.SerializePubKey(tapkey)))
+			require.Equal(
+				t,
+				fixture.TaprootKey,
+				hex.EncodeToString(schnorr.SerializePubKey(tapkey)),
+			)
 
 			for _, closure := range allClosures {
 				scriptBytes, err := closure.Script()
@@ -1483,7 +1487,7 @@ func TestTapscriptsVtxoScriptValidate(t *testing.T) {
 	// Exit delays in blocks are allowed only when the configured delays are in blocks
 	// (regtest). A configuration in seconds rejects any exit delay in blocks, while
 	// a configuration in blocks accepts exit delays in blocks, in seconds, or both.
-	t.Run("exit delay type", func(t *testing.T) {
+	t.Run("exit", func(t *testing.T) {
 		ownerKey, err := btcec.NewPrivateKey()
 		require.NoError(t, err)
 		owner := ownerKey.PubKey()
@@ -1505,8 +1509,8 @@ func TestTapscriptsVtxoScriptValidate(t *testing.T) {
 			}
 			for _, delay := range delays {
 				closures = append(closures, &script.CSVMultisigClosure{
-					MultisigClosure: script.MultisigClosure{PubKeys: []*btcec.PublicKey{owner}},
-					Locktime:        delay,
+					PubKeys:  []*btcec.PublicKey{owner},
+					Locktime: delay,
 				})
 			}
 			return &script.TapscriptsVtxoScript{Closures: closures}
@@ -1542,6 +1546,29 @@ func TestTapscriptsVtxoScriptValidate(t *testing.T) {
 					minLocktime:      blocks(20),
 					blockTypeAllowed: true,
 				},
+				{
+					name:        "exit delay in seconds at minimum",
+					script:      vtxoScript(seconds(512)),
+					minLocktime: seconds(512),
+				},
+				{
+					name:             "exit delay in blocks at minimum",
+					script:           vtxoScript(blocks(20)),
+					minLocktime:      blocks(20),
+					blockTypeAllowed: true,
+				},
+				{
+					name: "conditional CSV",
+					script: &script.TapscriptsVtxoScript{Closures: []script.Closure{
+						&script.MultisigClosure{PubKeys: []*btcec.PublicKey{owner, signer}},
+						&script.ConditionCSVMultisigClosure{
+							PubKeys:   []*btcec.PublicKey{owner},
+							Locktime:  seconds(1024),
+							Condition: []byte{txscript.OP_TRUE},
+						},
+					}},
+					minLocktime: seconds(512),
+				},
 			}
 
 			for _, tt := range tests {
@@ -1572,11 +1599,153 @@ func TestTapscriptsVtxoScriptValidate(t *testing.T) {
 					minLocktime: seconds(512),
 					errContains: "CSV block type not allowed",
 				},
+				{
+					name:        "exit delay in seconds below minimum",
+					script:      vtxoScript(seconds(512)),
+					minLocktime: seconds(1024),
+					errContains: "exit delay is too short",
+				},
+				{
+					name:             "exit delay in blocks below minimum",
+					script:           vtxoScript(blocks(10)),
+					minLocktime:      blocks(20),
+					blockTypeAllowed: true,
+					errContains:      "exit delay is too short",
+				},
 			}
 
 			for _, tt := range tests {
 				t.Run(tt.name, func(t *testing.T) {
 					err := tt.script.Validate(signer, tt.minLocktime, tt.blockTypeAllowed)
+					require.ErrorContains(t, err, tt.errContains)
+				})
+			}
+		})
+	})
+
+	// A forfeit closure may name the signer through its key tweaked by an
+	// arkade script: the caller passes the tweaked keys it can recognize.
+	t.Run("forfeit", func(t *testing.T) {
+		newKey := func() *btcec.PublicKey {
+			key, err := btcec.NewPrivateKey()
+			require.NoError(t, err)
+			return key.PubKey()
+		}
+		owner, signer, tweaked, otherTweaked := newKey(), newKey(), newKey(), newKey()
+		minLocktime := arklib.RelativeLocktime{Type: arklib.LocktimeTypeSecond, Value: 1024}
+
+		t.Run("valid", func(t *testing.T) {
+			tests := []struct {
+				name             string
+				closure          script.Closure
+				tweakedSigners   []*btcec.PublicKey
+				blockTypeAllowed bool
+			}{
+				{
+					name:    "plain key",
+					closure: &script.MultisigClosure{PubKeys: []*btcec.PublicKey{owner, signer}},
+				},
+				{
+					name:           "tweaked key only",
+					closure:        &script.MultisigClosure{PubKeys: []*btcec.PublicKey{owner, tweaked}},
+					tweakedSigners: []*btcec.PublicKey{tweaked},
+				},
+				{
+					name:           "no owner",
+					closure:        &script.MultisigClosure{PubKeys: []*btcec.PublicKey{tweaked}},
+					tweakedSigners: []*btcec.PublicKey{tweaked},
+				},
+				{
+					name:           "plain and tweaked keys",
+					closure:        &script.MultisigClosure{PubKeys: []*btcec.PublicKey{owner, signer, tweaked}},
+					tweakedSigners: []*btcec.PublicKey{tweaked},
+				},
+				{
+					name:    "plain and tweaked keys, tweak unknown",
+					closure: &script.MultisigClosure{PubKeys: []*btcec.PublicKey{owner, signer, tweaked}},
+				},
+				{
+					name: "CLTV timestamp, blocks disabled",
+					closure: &script.CLTVMultisigClosure{
+						PubKeys:  []*btcec.PublicKey{owner, signer},
+						Locktime: 500_000_000,
+					},
+				},
+				{
+					name: "CLTV block height, blocks enabled",
+					closure: &script.CLTVMultisigClosure{
+						PubKeys:  []*btcec.PublicKey{owner, signer},
+						Locktime: 144,
+					},
+					blockTypeAllowed: true,
+				},
+				{
+					name: "conditional multisig",
+					closure: &script.ConditionMultisigClosure{
+						PubKeys:   []*btcec.PublicKey{owner, signer},
+						Condition: []byte{txscript.OP_TRUE},
+					},
+				},
+			}
+
+			for _, tt := range tests {
+				t.Run(tt.name, func(t *testing.T) {
+					// Forfeit-only scripts also cover validation without exit leaves.
+					vtxoScript := &script.TapscriptsVtxoScript{Closures: []script.Closure{tt.closure}}
+					err := vtxoScript.Validate(signer, minLocktime, tt.blockTypeAllowed, tt.tweakedSigners...)
+					require.NoError(t, err)
+				})
+			}
+		})
+
+		t.Run("invalid", func(t *testing.T) {
+			tests := []struct {
+				name           string
+				closure        script.Closure
+				tweakedSigners []*btcec.PublicKey
+				errContains    string
+			}{
+				{
+					name:        "empty pubkeys",
+					closure:     &script.MultisigClosure{},
+					errContains: "expected MultisigClosure, CLTVMultisigClosure or ConditionMultisigClosure",
+				},
+				{
+					name: "CLTV block type not allowed",
+					closure: &script.CLTVMultisigClosure{
+						PubKeys:  []*btcec.PublicKey{owner, signer},
+						Locktime: 144,
+					},
+					errContains: "CLTV block type not allowed",
+				},
+				{
+					name:           "two tweaked keys",
+					closure:        &script.MultisigClosure{PubKeys: []*btcec.PublicKey{owner, tweaked, otherTweaked}},
+					tweakedSigners: []*btcec.PublicKey{tweaked, otherTweaked},
+					errContains:    "signer pubkey found twice",
+				},
+				{
+					name:        "plain key twice",
+					closure:     &script.MultisigClosure{PubKeys: []*btcec.PublicKey{owner, signer, signer}},
+					errContains: "signer pubkey found twice",
+				},
+				{
+					name:        "tweaked key not passed",
+					closure:     &script.MultisigClosure{PubKeys: []*btcec.PublicKey{owner, tweaked}},
+					errContains: "signer pubkey not found",
+				},
+				{
+					name:           "another tweaked key passed",
+					closure:        &script.MultisigClosure{PubKeys: []*btcec.PublicKey{owner, tweaked}},
+					tweakedSigners: []*btcec.PublicKey{otherTweaked},
+					errContains:    "signer pubkey not found",
+				},
+			}
+
+			for _, tt := range tests {
+				t.Run(tt.name, func(t *testing.T) {
+					vtxoScript := &script.TapscriptsVtxoScript{Closures: []script.Closure{tt.closure}}
+					err := vtxoScript.Validate(signer, minLocktime, false, tt.tweakedSigners...)
 					require.ErrorContains(t, err, tt.errContains)
 				})
 			}

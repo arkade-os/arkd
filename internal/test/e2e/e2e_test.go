@@ -50,7 +50,9 @@ import (
 )
 
 const (
-	password         = "password"
+	password = "password"
+	// arkd-signer's checkpoint and forfeit scripts in docker-compose.regtest.yml derive from it
+	walletMnemonic   = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art"
 	delegateLocktime = arklib.AbsoluteLocktime(10)
 )
 
@@ -9818,7 +9820,7 @@ func TestDeprecatedSignerKey(t *testing.T) {
 // What it covers is the end-to-end outcome, that fraud is punished after a hard
 // rotation. That no live signing happens on the way is pinned by
 // domain.TestForfeitTxReadyToBroadcast, and was confirmed on regtest by observing
-// the signer record no SignTransaction call in the fraud window.
+// the signer record no SignBatchFinalization call in the fraud window.
 func TestEagerForfeitSurvivesWalletRotation(t *testing.T) {
 	require.NoError(t, generateBlocks(1))
 

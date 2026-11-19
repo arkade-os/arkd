@@ -1036,13 +1036,13 @@ func (m *mockTxBuilder) GetSweepableBatchOutputs(
 }
 
 func (m *mockTxBuilder) VerifyVtxoTapscriptSigs(
-	tx string, mustIncludeSignerSig bool,
+	tx string, mustIncludeSignerSig bool, _ ...*btcec.PublicKey,
 ) (bool, *psbt.Packet, error) {
 	return false, nil, nil
 }
 
 func (m *mockTxBuilder) VerifyBoardingTapscriptSigs(
-	signedTx string, commitmentTx string,
+	signedTx string, commitmentTx string, _ ...*btcec.PublicKey,
 ) (map[uint32]ports.SignedBoardingInput, error) {
 	return nil, nil
 }

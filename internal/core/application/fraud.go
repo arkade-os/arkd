@@ -10,10 +10,13 @@ import (
 	"sync"
 
 	"github.com/arkade-os/arkd/internal/core/domain"
+	"github.com/arkade-os/arkd/internal/core/ports"
 	arklib "github.com/arkade-os/arkd/pkg/ark-lib"
 	"github.com/arkade-os/arkd/pkg/ark-lib/tree"
 	"github.com/arkade-os/arkd/pkg/ark-lib/txsigner"
 	"github.com/arkade-os/arkd/pkg/ark-lib/txutils"
+	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/btcsuite/btcd/btcec/v2/schnorr"
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/psbt/v2"
@@ -270,21 +273,26 @@ func (s *service) broadcastForfeitTx(ctx context.Context, vtxo domain.Vtxo) erro
 		return fmt.Errorf("failed to encode forfeit tx: %s", err)
 	}
 
-	// Forfeit txs are signed by the operator at collection time, so the stored tx
-	// is usually already broadcast-ready. Re-signing would append a duplicate
-	// operator signature and produce an invalid PSBT (duplicate key), so we only
-	// sign here when a signature is still missing, as on a legacy forfeit stored
-	// without the operator's half.
+	var intent *ports.IntentProof
+	for _, registered := range round.Intents {
+		if slices.ContainsFunc(registered.Inputs, func(input domain.Vtxo) bool {
+			return input.Outpoint == vtxo.Outpoint
+		}) {
+			intent = &ports.IntentProof{Proof: registered.Proof, Message: registered.Message}
+			break
+		}
+	}
+
+	// support old forfeits that are not signed by the operator
 	signedForfeitTx := forfeitTxB64
 	if !domain.ForfeitTxReadyToBroadcast(forfeitTx) {
-		signedForfeitTx, err = s.signer.SignTransaction(ctx, forfeitTxB64, nil)
+		signedForfeitTx, err = s.signForfeit(ctx, forfeitTxB64, intent)
 		if err != nil {
 			return fmt.Errorf("failed to sign forfeit tx: %s", err)
 		}
 	}
 
-	// The wallet also signs the vtxo input with its forfeit key. The finalizer
-	// ignores it as long as that key is not in the forfeit closure.
+	// the wallet also signs the vtxo input with its forfeit key, the finalizer ignores it
 	forfeitTxHex, err := s.wallet.SignTransaction(ctx, signedForfeitTx, true)
 	if err != nil {
 		return fmt.Errorf("failed to sign forfeit connector input: %s", err)
@@ -307,11 +315,11 @@ func (s *service) broadcastForfeitTx(ctx context.Context, vtxo domain.Vtxo) erro
 		log.WithError(err).
 			Warnf("forfeit tx %s rejected, rebuilding and retrying", forfeit.TxHash())
 
-		rebuilt, err := s.rebuildForfeitTx(ctx, vtxo, round.Connectors, forfeitTxB64)
+		rebuilt, err := s.rebuildForfeitTx(ctx, vtxo, round.Connectors, forfeitTxB64, intent)
 		if err != nil {
 			return fmt.Errorf("failed to rebuild forfeit tx: %w", err)
 		}
-		signed, err := s.signer.SignTransaction(ctx, rebuilt, nil)
+		signed, err := s.signForfeit(ctx, rebuilt, intent)
 		if err != nil {
 			return fmt.Errorf("failed to sign rebuilt forfeit tx: %w", err)
 		}
@@ -329,10 +337,28 @@ func (s *service) broadcastForfeitTx(ctx context.Context, vtxo domain.Vtxo) erro
 	return nil
 }
 
+func (s *service) signForfeit(
+	ctx context.Context, forfeitTx string, intent *ports.IntentProof,
+) (string, error) {
+	batch := ports.BatchFinalization{ForfeitTxs: []string{forfeitTx}}
+	if intent != nil {
+		batch.Intents = []ports.IntentProof{*intent}
+	}
+	signed, err := s.signer.SignBatchFinalization(ctx, batch)
+	if err != nil {
+		return "", err
+	}
+	if len(signed.ForfeitTxs) != 1 {
+		return "", fmt.Errorf("signer returned %d forfeit txs, expected 1", len(signed.ForfeitTxs))
+	}
+	return signed.ForfeitTxs[0], nil
+}
+
 // rebuildForfeitTx keeps the VTXO spending proof and other parties' signatures,
 // discarding operator signatures and metadata before asking the signer to retry.
 func (s *service) rebuildForfeitTx(
 	ctx context.Context, vtxo domain.Vtxo, connectors tree.FlatTxTree, forfeitTx string,
+	intent *ports.IntentProof,
 ) (string, error) {
 	verified, err := s.builder.VerifyAndRebuildForfeitTxs(
 		[]domain.Vtxo{vtxo},
@@ -353,6 +379,29 @@ func (s *service) rebuildForfeitTx(
 	operatorKeys, err := s.operatorXOnlyKeys(ctx)
 	if err != nil {
 		return "", err
+	}
+	var scriptHashes [][]byte
+	if intent != nil {
+		proof, err := psbt.NewFromRawBytes(strings.NewReader(intent.Proof), true)
+		if err != nil {
+			return "", fmt.Errorf("failed to parse intent proof: %w", err)
+		}
+		scriptHashes, err = arkadeScriptHashes(proof.UnsignedTx)
+		if err != nil {
+			return "", err
+		}
+	}
+	// The intent's scripts identify our tweaked keys; the forfeit only carries their signatures.
+	pubkeys := make([]*btcec.PublicKey, 0, len(operatorKeys))
+	for _, key := range operatorKeys {
+		pubkey, err := schnorr.ParsePubKey(key)
+		if err != nil {
+			return "", err
+		}
+		pubkeys = append(pubkeys, pubkey)
+	}
+	for _, tweaked := range tweakedPubkeys(pubkeys, scriptHashes) {
+		operatorKeys = append(operatorKeys, schnorr.SerializePubKey(tweaked))
 	}
 	for i := range rebuilt.Inputs {
 		rebuilt.Inputs[i].TaprootScriptSpendSig = slices.DeleteFunc(

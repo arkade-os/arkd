@@ -16,7 +16,6 @@ import (
 	"github.com/arkade-os/arkd/pkg/arkd-wallet/core/application"
 	"github.com/arkade-os/arkd/pkg/arkd-wallet/core/ports"
 	"github.com/btcsuite/btcd/btcec/v2"
-	"github.com/btcsuite/btcd/btcec/v2/schnorr"
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/btcutil/v2/coinset"
 	"github.com/btcsuite/btcd/chaincfg/v2"
@@ -679,26 +678,11 @@ func (w *wallet) SignTransaction(
 		}
 
 		if len(input.TaprootLeafScript) > 0 {
-			signingKey := w.keyMgr.forfeitPrvkey
-
-			tapLeaf := txscript.NewBaseTapLeaf(input.TaprootLeafScript[0].Script)
-
-			signature, err := txscript.RawTxInTapscriptSignature(
-				ptx.UnsignedTx, txSigHashes, inputIndex, input.WitnessUtxo.Value,
-				input.WitnessUtxo.PkScript, tapLeaf, input.SighashType, signingKey,
-			)
-			if err != nil {
+			if err := txsigner.SignTapscriptInput(
+				ptx, inputIndex, w.keyMgr.forfeitPrvkey, txSigHashes,
+			); err != nil {
 				return "", err
 			}
-
-			leafHash := tapLeaf.TapHash()
-
-			ptx.Inputs[inputIndex].TaprootScriptSpendSig = append(ptx.Inputs[inputIndex].TaprootScriptSpendSig, &psbt.TaprootScriptSpendSig{
-				Signature:   signature[:64], // remove the last byte (sig hash type) because signature is already encoded
-				XOnlyPubKey: schnorr.SerializePubKey(signingKey.PubKey()),
-				LeafHash:    leafHash[:],
-				SigHash:     input.SighashType,
-			})
 			continue
 		}
 

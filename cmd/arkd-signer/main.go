@@ -36,10 +36,7 @@ func main() {
 
 	log.SetLevel(log.Level(cfg.LogLevel))
 
-	svc, err := grpcservice.NewService(cfg)
-	if err != nil {
-		log.Fatalf("failed to create arkd-signer service: %s", err)
-	}
+	svc := grpcservice.NewService(cfg)
 
 	log.Infof("arkd-signer config: %s", cfg)
 

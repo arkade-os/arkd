@@ -10,9 +10,8 @@ import (
 	signerv1 "github.com/arkade-os/arkd/api-spec/protobuf/gen/signer/v1"
 	"github.com/arkade-os/arkd/pkg/arkd-signer/config"
 	"github.com/arkade-os/arkd/pkg/arkd-signer/interface/grpc/handlers"
+	"github.com/arkade-os/arkd/pkg/arkd-signer/interface/grpc/interceptors"
 	log "github.com/sirupsen/logrus"
-	"golang.org/x/net/http2"
-	"golang.org/x/net/http2/h2c"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	grpchealth "google.golang.org/grpc/health/grpc_health_v1"
@@ -24,24 +23,28 @@ type service struct {
 	grpcSrv *grpc.Server
 }
 
-func NewService(cfg *config.Config) (*service, error) {
-	return &service{
-		cfg: cfg,
-	}, nil
+func NewService(cfg *config.Config) *service {
+	return &service{cfg: cfg}
 }
 
 func (s *service) Start() error {
 	grpcSrv := grpc.NewServer(
 		grpc.Creds(insecure.NewCredentials()),
-		grpc.UnaryInterceptor(unaryLogger),
-		grpc.StreamInterceptor(streamLogger),
+		interceptors.UnaryInterceptor(),
+		interceptors.StreamInterceptor(),
 	)
-	signerv1.RegisterSignerServiceServer(grpcSrv, handlers.NewSignerHandler(s.cfg.SignerSvc))
+	signerv1.RegisterSignerServiceServer(
+		grpcSrv, handlers.NewSignerHandler(s.cfg.SignerSvc),
+	)
 	grpchealth.RegisterHealthServer(grpcSrv, handlers.NewHealthHandler())
 
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	protocols.SetUnencryptedHTTP2(true)
 	s.server = &http.Server{
-		Addr:    fmt.Sprintf(":%d", s.cfg.Port),
-		Handler: h2c.NewHandler(router(grpcSrv), &http2.Server{}),
+		Addr:      fmt.Sprintf(":%d", s.cfg.Port),
+		Handler:   router(grpcSrv),
+		Protocols: protocols,
 	}
 	s.grpcSrv = grpcSrv
 
@@ -65,6 +68,7 @@ func (s *service) Stop() {
 	if s.grpcSrv != nil {
 		s.grpcSrv.GracefulStop()
 	}
+	s.cfg.SignerSvc.Stop()
 }
 
 // router serves gRPC only, plus /healthz for the container healthcheck.
@@ -76,26 +80,4 @@ func router(grpcServer http.Handler) http.Handler {
 		}
 		grpcServer.ServeHTTP(w, r)
 	})
-}
-
-func unaryLogger(
-	ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler,
-) (any, error) {
-	log.Debugf("gRPC method: %s", info.FullMethod)
-	resp, err := handler(ctx, req)
-	if err != nil {
-		log.WithError(err).Warnf("gRPC method failed: %s", info.FullMethod)
-	}
-	return resp, err
-}
-
-func streamLogger(
-	srv any, stream grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler,
-) error {
-	log.Debugf("gRPC method: %s", info.FullMethod)
-	err := handler(srv, stream)
-	if err != nil {
-		log.WithError(err).Warnf("gRPC method failed: %s", info.FullMethod)
-	}
-	return err
 }

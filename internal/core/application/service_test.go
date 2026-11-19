@@ -2427,10 +2427,14 @@ func (s *testTapscriptSigner) GetDeprecatedPubkeys(
 	return nil, nil
 }
 
-func (s *testTapscriptSigner) SignTransaction(
-	_ context.Context, tx string, _ []int,
-) (string, error) {
-	return signTapscriptInputs(s.t, tx, s.prv), nil
+func (s *testTapscriptSigner) SignOffchainTx(
+	_ context.Context, arkTx string, checkpointTxs []string, _ map[wire.OutPoint]int64,
+) (string, []string, error) {
+	signedCheckpoints := make([]string, 0, len(checkpointTxs))
+	for _, tx := range checkpointTxs {
+		signedCheckpoints = append(signedCheckpoints, signTapscriptInputs(s.t, tx, s.prv))
+	}
+	return signTapscriptInputs(s.t, arkTx, s.prv), signedCheckpoints, nil
 }
 
 // testOneShotRepos backs the repos mockedRepoManager has no expectations for: the event store
@@ -2591,6 +2595,7 @@ type testLiveStore struct {
 	intents     ports.IntentStore
 	settings    ports.SettingsStore
 	offchainTxs ports.OffChainTxStore
+	round       *domain.Round
 	treeSigning ports.TreeSigningSessionsStore
 }
 
@@ -2600,6 +2605,13 @@ func (s testLiveStore) CosignedUtxos() ports.CosignedUtxosStore {
 }
 
 func (s testLiveStore) Intents() ports.IntentStore { return s.intents }
+
+func (s testLiveStore) CurrentRound() ports.CurrentRoundStore {
+	if s.round == nil {
+		return startRoundTestCurrentRound{round: &domain.Round{}}
+	}
+	return startRoundTestCurrentRound{round: s.round}
+}
 
 func (s testLiveStore) Settings() ports.SettingsStore { return s.settings }
 

@@ -963,14 +963,18 @@ func setupClientWallet(t *testing.T, prvkey ...string) wallet.Wallet {
 }
 
 func setupIdentity(t *testing.T) (clientlib.Identity, *btcec.PublicKey, error) {
+	privkey, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+
+	return setupIdentityWithKey(t, privkey)
+}
+
+func setupIdentityWithKey(
+	t *testing.T, privkey *btcec.PrivateKey,
+) (clientlib.Identity, *btcec.PublicKey, error) {
 	store, err := identityinmemorystore.NewStore()
 	require.NoError(t, err)
-	require.NotNil(t, store)
-
 	identity, err := singlekeyidentity.NewIdentity(store)
-	require.NoError(t, err)
-
-	privkey, err := btcec.NewPrivateKey()
 	require.NoError(t, err)
 
 	privkeyHex := hex.EncodeToString(privkey.Serialize())
@@ -1619,14 +1623,8 @@ func setupArkd() error {
 		return refill(adminHttpClient)
 	}
 
-	url = fmt.Sprintf("%s/v1/admin/wallet/seed", adminUrl)
-	seed, err := get[seedResp](adminHttpClient, url, "seed")
-	if err != nil {
-		return err
-	}
-
 	url = fmt.Sprintf("%s/v1/admin/wallet/create", adminUrl)
-	body := fmt.Sprintf(`{"seed": "%s", "password": "%s"}`, seed.Seed, password)
+	body := fmt.Sprintf(`{"seed": "%s", "password": "%s"}`, walletMnemonic, password)
 	if err := post(adminHttpClient, url, body, "create"); err != nil {
 		return err
 	}
@@ -1650,9 +1648,6 @@ type statusResp struct {
 	Initialized bool `json:"initialized"`
 	Unlocked    bool `json:"unlocked"`
 	Synced      bool `json:"synced"`
-}
-type seedResp struct {
-	Seed string `json:"seed"`
 }
 type addressResp struct {
 	Address string `json:"address"`

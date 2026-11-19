@@ -434,3 +434,14 @@ func TestVerifyAndRebuildForfeitTxsZeroLocktimeCltvNeedsNonFinalSequence(t *test
 	require.NoError(t, err)
 	require.Len(t, valid, 1)
 }
+
+func TestVerifyAndRebuildForfeitTxsAcceptsUnsignedVtxoInput(t *testing.T) {
+	builder, vtxos, connectors, forfeit := newForfeitScenario(t)
+	for i := range forfeit.Inputs {
+		forfeit.Inputs[i].TaprootScriptSpendSig = nil
+	}
+
+	valid, err := builder.VerifyAndRebuildForfeitTxs(vtxos, connectors, []string{encodeTx(t, forfeit)})
+	require.NoError(t, err)
+	require.Contains(t, valid, vtxos[0].Outpoint)
+}

@@ -65,10 +65,11 @@ type TxBuilder interface {
 	GetSweepableBatchOutputs(vtxoTree *tree.TxTree) (
 		vtxoTreeExpiry *arklib.RelativeLocktime, batchOutputs *TxInput, err error,
 	)
+	// signerKeys are arkade-tweaked keys treated as the signer's own.
 	VerifyVtxoTapscriptSigs(
-		tx string, mustIncludeSignerSig bool,
+		tx string, mustIncludeSignerSig bool, signerKeys ...*btcec.PublicKey,
 	) (valid bool, ptx *psbt.Packet, err error)
 	VerifyBoardingTapscriptSigs(
-		signedTx string, commitmentTx string,
+		signedTx string, commitmentTx string, signerKeys ...*btcec.PublicKey,
 	) (map[uint32]SignedBoardingInput, error)
 }

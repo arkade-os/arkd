@@ -1,218 +1,194 @@
-package application_test
+package application
 
 import (
+	"bytes"
 	"encoding/hex"
+	"encoding/json"
+	"os"
+	"strconv"
 	"strings"
 	"testing"
 
-	arklib "github.com/arkade-os/arkd/pkg/ark-lib"
-	arkscript "github.com/arkade-os/arkd/pkg/ark-lib/script"
-	"github.com/arkade-os/arkd/pkg/arkd-signer/core/application"
+	"github.com/arkade-os/arkd/pkg/ark-lib/txutils"
+	"github.com/arkade-os/arkd/pkg/arkd-signer/core/domain"
+	"github.com/arkade-os/emulator/pkg/arkade"
+	"github.com/arkade-os/emulator/pkg/emulator"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
-	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/psbt/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/stretchr/testify/require"
 )
 
-func TestGetPubkey(t *testing.T) {
-	priv, err := btcec.NewPrivateKey()
-	require.NoError(t, err)
-	svc := application.New(priv, nil)
+const signFixturesFile = "testdata/sign_transaction.json"
 
-	require.Equal(t, hex.EncodeToString(priv.PubKey().SerializeCompressed()), svc.GetPubkey())
-}
+func TestSignTransaction(t *testing.T) {
+	fix := loadSignFixtures(t)
+	svc := New(fixtureSignerKeys(t, fix.SignerKeys), nil)
 
-func TestGetDeprecatedPubkeys(t *testing.T) {
-	current, err := btcec.NewPrivateKey()
-	require.NoError(t, err)
-	old, err := btcec.NewPrivateKey()
-	require.NoError(t, err)
-
-	svc := application.New(current, []application.DeprecatedSignerKey{
-		{Key: old, CutoffDate: 1234},
+	t.Run("valid", func(t *testing.T) {
+		for _, c := range fix.Valid {
+			t.Run(c.Name, func(t *testing.T) {
+				ptx := decodePSBT(t, c.Tx)
+				require.NoError(t, svc.signTransaction(ptx, fixtureRequests(t, ptx, c.Requests)))
+				assertSignatures(t, ptx, c.Signatures)
+			})
+		}
 	})
 
-	deprecated := svc.GetDeprecatedPubkeys()
-	require.Len(t, deprecated, 1)
-	require.Equal(t,
-		hex.EncodeToString(old.PubKey().SerializeCompressed()), deprecated[0].Pubkey)
-	require.EqualValues(t, 1234, deprecated[0].CutoffDate)
-}
-
-func TestSignTransactionSelectsKeyByLeaf(t *testing.T) {
-	owner, err := btcec.NewPrivateKey()
-	require.NoError(t, err)
-	current, err := btcec.NewPrivateKey()
-	require.NoError(t, err)
-	old, err := btcec.NewPrivateKey()
-	require.NoError(t, err)
-
-	tests := []struct {
-		name       string
-		svc        *application.Signer
-		leafSigner *btcec.PublicKey
-		wantSigner *btcec.PublicKey
-	}{
-		{
-			name:       "current key",
-			svc:        application.New(current, nil),
-			leafSigner: current.PubKey(),
-			wantSigner: current.PubKey(),
-		},
-		{
-			name: "deprecated key by leaf",
-			svc: application.New(current, []application.DeprecatedSignerKey{
-				{Key: old, CutoffDate: 0},
-			}),
-			leafSigner: old.PubKey(),
-			wantSigner: old.PubKey(),
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			b64 := signablePacket(t, owner, multisig(owner, tt.leafSigner))
-			signed, err := tt.svc.SignTransaction(b64, nil)
-			require.NoError(t, err)
-
-			out, err := psbt.NewFromRawBytes(strings.NewReader(signed), true)
-			require.NoError(t, err)
-			require.Len(t, out.Inputs[0].TaprootScriptSpendSig, 1)
-			require.Equal(t,
-				hex.EncodeToString(schnorr.SerializePubKey(tt.wantSigner)),
-				hex.EncodeToString(out.Inputs[0].TaprootScriptSpendSig[0].XOnlyPubKey),
-			)
-		})
-	}
-
-	t.Run("deprecated key is selected for every closure type", func(t *testing.T) {
-		csv := arklib.RelativeLocktime{Type: arklib.LocktimeTypeBlock, Value: 144}
-		condition := []byte{txscript.OP_TRUE}
-
-		for _, tc := range []struct {
-			name    string
-			closure arkscript.Closure
-		}{
-			{
-				name:    "multisig",
-				closure: multisig(owner, old.PubKey()),
-			},
-			{
-				name: "csv multisig",
-				closure: &arkscript.CSVMultisigClosure{
-					MultisigClosure: *multisig(owner, old.PubKey()),
-					Locktime:        csv,
-				},
-			},
-			{
-				name: "cltv multisig",
-				closure: &arkscript.CLTVMultisigClosure{
-					MultisigClosure: *multisig(owner, old.PubKey()),
-					Locktime:        arklib.AbsoluteLocktime(500_000),
-				},
-			},
-			{
-				name: "condition multisig",
-				closure: &arkscript.ConditionMultisigClosure{
-					MultisigClosure: *multisig(owner, old.PubKey()),
-					Condition:       condition,
-				},
-			},
-			{
-				name: "condition csv multisig",
-				closure: &arkscript.ConditionCSVMultisigClosure{
-					CSVMultisigClosure: arkscript.CSVMultisigClosure{
-						MultisigClosure: *multisig(owner, old.PubKey()),
-						Locktime:        csv,
-					},
-					Condition: condition,
-				},
-			},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				svc := application.New(current, []application.DeprecatedSignerKey{
-					{Key: old, CutoffDate: 0},
-				})
-
-				b64 := signablePacket(t, owner, tc.closure)
-				signed, err := svc.SignTransaction(b64, nil)
-				require.NoError(t, err)
-
-				out, err := psbt.NewFromRawBytes(strings.NewReader(signed), true)
-				require.NoError(t, err)
-				require.Len(t, out.Inputs[0].TaprootScriptSpendSig, 1)
-				require.Equal(t,
-					hex.EncodeToString(schnorr.SerializePubKey(old.PubKey())),
-					hex.EncodeToString(out.Inputs[0].TaprootScriptSpendSig[0].XOnlyPubKey),
-					"expected the deprecated key named in the leaf, got the current key",
-				)
+	t.Run("invalid", func(t *testing.T) {
+		for _, c := range fix.Invalid {
+			t.Run(c.Name, func(t *testing.T) {
+				ptx := decodePSBT(t, c.Tx)
+				err := svc.signTransaction(ptx, fixtureRequests(t, ptx, c.Requests))
+				require.ErrorContains(t, err, c.ErrorContains)
 			})
 		}
 	})
 }
 
-func TestSignRejectsMissingWitnessUtxo(t *testing.T) {
-	priv, err := btcec.NewPrivateKey()
-	require.NoError(t, err)
-	svc := application.New(priv, nil)
+func TestSignBatchFinalization(t *testing.T) {
+	fix := loadSignFixtures(t)
+	svc := New(fixtureSignerKeys(t, fix.SignerKeys), emulator.New(arkade.DefaultComputeLimits()))
+	t.Cleanup(svc.Stop)
+	fixture := fix.Valid[0]
 
-	tx := wire.NewMsgTx(2)
-	tx.AddTxIn(&wire.TxIn{
-		PreviousOutPoint: wire.OutPoint{Hash: chainhash.Hash{0x02}, Index: 0},
+	t.Run("valid", func(t *testing.T) {
+		for _, tt := range []struct {
+			name           string
+			withCommitment bool
+		}{
+			{name: "forfeits only"},
+			{name: "commitment and forfeits", withCommitment: true},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				finalization := emulator.BatchFinalization{
+					Forfeits: []*psbt.Packet{decodePSBT(t, fixture.Tx)},
+				}
+				if tt.withCommitment {
+					finalization.CommitmentTx = decodePSBT(t, fixture.Tx)
+				}
+				signed, err := svc.SignBatchFinalization(t.Context(), finalization)
+				require.NoError(t, err)
+				if tt.withCommitment {
+					require.NotNil(t, signed.CommitmentTx)
+					assertSignatures(t, signed.CommitmentTx, fixture.Signatures)
+				} else {
+					require.Nil(t, signed.CommitmentTx)
+				}
+				require.Len(t, signed.Forfeits, 1)
+				assertSignatures(t, signed.Forfeits[0], fixture.Signatures)
+			})
+		}
 	})
-	ptx, err := psbt.NewFromUnsignedTx(tx)
-	require.NoError(t, err)
-	b64, err := ptx.B64Encode()
-	require.NoError(t, err)
-
-	_, err = svc.SignTransaction(b64, nil)
-	require.Error(t, err)
 }
 
-func multisig(owner *btcec.PrivateKey, leafSigner *btcec.PublicKey) *arkscript.MultisigClosure {
-	return &arkscript.MultisigClosure{
-		PubKeys: []*btcec.PublicKey{owner.PubKey(), leafSigner},
-		Type:    arkscript.MultisigTypeChecksig,
+func loadSignFixtures(t *testing.T) signFixtureFile {
+	data, err := os.ReadFile(signFixturesFile)
+	require.NoError(t, err)
+	var fix signFixtureFile
+	require.NoError(t, json.Unmarshal(data, &fix))
+	return fix
+}
+
+func fixtureSignerKeys(t *testing.T, keys []signFixtureKey) []*domain.SignerKey {
+	out := make([]*domain.SignerKey, 0, len(keys))
+	for _, k := range keys {
+		buf, err := hex.DecodeString(k.Prv)
+		require.NoError(t, err)
+		prv, _ := btcec.PrivKeyFromBytes(buf)
+		out = append(out, domain.NewSignerKey(prv, k.CutoffDate, k.Current))
+	}
+	return out
+}
+
+// fixtureRequests attaches the requests to ptx, or to another packet when the
+// fixture names another txid.
+func fixtureRequests(t *testing.T, ptx *psbt.Packet, reqs []signFixtureRequest) []emulator.SignRequest {
+	out := make([]emulator.SignRequest, 0, len(reqs))
+	for _, r := range reqs {
+		packet := ptx
+		if r.Txid != ptx.UnsignedTx.TxID() {
+			packet = &psbt.Packet{UnsignedTx: wire.NewMsgTx(3), Inputs: make([]psbt.PInput, len(ptx.Inputs))}
+		}
+		scriptHash, err := hex.DecodeString(r.ScriptHash)
+		require.NoError(t, err)
+		var keys []*btcec.PublicKey
+		for _, k := range r.ClosurePubKeys {
+			buf, err := hex.DecodeString(k)
+			require.NoError(t, err)
+			pub, err := schnorr.ParsePubKey(buf)
+			require.NoError(t, err)
+			keys = append(keys, pub)
+		}
+		out = append(out, emulator.SignRequest{
+			Packet: packet, InputIndex: r.InputIndex, ScriptHash: scriptHash, ClosurePubKeys: keys,
+		})
+	}
+	return out
+}
+
+// assertSignatures checks every input carries exactly the expected signers' sigs, each valid.
+func assertSignatures(t *testing.T, ptx *psbt.Packet, want map[string][]string) {
+	fetcher, err := txutils.GetPrevOutputFetcher(ptx)
+	require.NoError(t, err)
+	sigHashes := txscript.NewTxSigHashes(ptx.UnsignedTx, fetcher)
+
+	for i, in := range ptx.Inputs {
+		var got []string
+		for _, sig := range in.TaprootScriptSpendSig {
+			got = append(got, hex.EncodeToString(sig.XOnlyPubKey))
+
+			leaf := txscript.NewBaseTapLeaf(in.TaprootLeafScript[0].Script)
+			leafHash := leaf.TapHash()
+			require.True(t, bytes.Equal(sig.LeafHash, leafHash[:]), "input %d leaf hash", i)
+			sigHashType := sig.SigHash
+			if sigHashType == 0 {
+				sigHashType = txscript.SigHashDefault
+			}
+			msg, err := txscript.CalcTapscriptSignaturehash(sigHashes, sigHashType, ptx.UnsignedTx, i, fetcher, leaf)
+			require.NoError(t, err)
+			parsed, err := schnorr.ParseSignature(sig.Signature)
+			require.NoError(t, err)
+			pub, err := schnorr.ParsePubKey(sig.XOnlyPubKey)
+			require.NoError(t, err)
+			require.True(t, parsed.Verify(msg, pub), "input %d signature by %x", i, sig.XOnlyPubKey)
+		}
+		require.ElementsMatch(t, want[strconv.Itoa(i)], got, "input %d signers", i)
 	}
 }
 
-func signablePacket(t *testing.T, owner *btcec.PrivateKey, closure arkscript.Closure) string {
-	t.Helper()
-	leaf, err := closure.Script()
+func decodePSBT(t *testing.T, b64 string) *psbt.Packet {
+	ptx, err := psbt.NewFromRawBytes(strings.NewReader(b64), true)
 	require.NoError(t, err)
+	return ptx
+}
 
-	tapLeaf := txscript.NewBaseTapLeaf(leaf)
-	tapTree := txscript.AssembleTaprootScriptTree(tapLeaf)
-	rootHash := tapTree.RootNode.TapHash()
-	outputKey := txscript.ComputeTaprootOutputKey(owner.PubKey(), rootHash[:])
-	pkScript, err := txscript.NewScriptBuilder().
-		AddOp(txscript.OP_1).AddData(schnorr.SerializePubKey(outputKey)).Script()
-	require.NoError(t, err)
+type signFixtureFile struct {
+	SignerKeys []signFixtureKey  `json:"signerKeys"`
+	Valid      []signFixtureCase `json:"valid"`
+	Invalid    []signFixtureCase `json:"invalid"`
+}
 
-	ctrlBlock := tapTree.LeafMerkleProofs[0].ToControlBlock(owner.PubKey())
-	ctrlBytes, err := ctrlBlock.ToBytes()
-	require.NoError(t, err)
+type signFixtureKey struct {
+	Prv        string `json:"prv"`
+	CutoffDate int64  `json:"cutoffDate,omitempty"`
+	Current    bool   `json:"current,omitempty"`
+}
 
-	prevHash, err := chainhash.NewHashFromStr(
-		"0000000000000000000000000000000000000000000000000000000000000001")
-	require.NoError(t, err)
-	prevOut := wire.OutPoint{Hash: *prevHash, Index: 0}
-	unsigned := wire.NewMsgTx(2)
-	unsigned.AddTxIn(wire.NewTxIn(&prevOut, nil, nil))
-	unsigned.AddTxOut(&wire.TxOut{Value: 900, PkScript: pkScript})
+type signFixtureCase struct {
+	Name     string               `json:"name"`
+	Tx       string               `json:"tx"`
+	Requests []signFixtureRequest `json:"requests,omitempty"`
+	// Signatures maps an input index to the xonly keys expected to sign it.
+	Signatures    map[string][]string `json:"signatures,omitempty"`
+	ErrorContains string              `json:"errorContains,omitempty"`
+}
 
-	packet, err := psbt.NewFromUnsignedTx(unsigned)
-	require.NoError(t, err)
-	packet.Inputs[0].WitnessUtxo = &wire.TxOut{Value: 1000, PkScript: pkScript}
-	packet.Inputs[0].TaprootLeafScript = []*psbt.TaprootTapLeafScript{{
-		ControlBlock: ctrlBytes,
-		Script:       leaf,
-		LeafVersion:  txscript.BaseLeafVersion,
-	}}
-	b64, err := packet.B64Encode()
-	require.NoError(t, err)
-	return b64
+type signFixtureRequest struct {
+	Txid           string   `json:"txid"`
+	InputIndex     int      `json:"inputIndex"`
+	ScriptHash     string   `json:"scriptHash"`
+	ClosurePubKeys []string `json:"closurePubKeys"`
 }

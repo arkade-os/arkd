@@ -46,8 +46,7 @@ func LoadConfig() (*Config, error) {
 	viper.SetDefault(Network, defaultNetwork)
 	viper.SetDefault(OtelPushInterval, defaultOtelPushInterval)
 
-	// The signer keys are configured on arkd-signer, so a value here is a secret
-	// sitting unused in this service's environment.
+	// signer keys moved to arkd-signer: a value here is an unused secret
 	for _, key := range []string{"SIGNER_KEY", "DEPRECATED_SIGNER_KEYS"} {
 		if viper.GetString(key) != "" {
 			log.Warnf(

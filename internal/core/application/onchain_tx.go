@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	terrors "errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/arkade-os/arkd/pkg/ark-lib/script"
 	"github.com/arkade-os/arkd/pkg/ark-lib/txutils"
 	"github.com/arkade-os/arkd/pkg/errors"
+	"github.com/arkade-os/emulator/pkg/arkade"
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
@@ -37,7 +39,7 @@ func (s *service) CosignOnchainTx(
 			WithMetadata(errors.PsbtMetadata{Tx: tx})
 	}
 
-	inputsToCosign, inputIndexes, vErr := s.validateOnchainTx(ctx, tx, ptx)
+	inputsToCosign, _, vErr := s.validateOnchainTx(ctx, tx, ptx)
 	if vErr != nil {
 		return "", vErr
 	}
@@ -69,9 +71,17 @@ func (s *service) CosignOnchainTx(
 		}
 	}()
 
-	// Cosign the tx
-	signedTx, err := s.signer.SignTransaction(ctx, tx, inputIndexes)
+	// Cosign the tx, re-encoded since validation may have added the prevout txs.
+	txToSign, err := ptx.B64Encode()
 	if err != nil {
+		return "", errors.INTERNAL_ERROR.New("something went wrong, please retry").
+			WithInternalCause(fmt.Errorf("failed to encode tx: %w", err))
+	}
+	signedTx, err := s.signer.SignOnchainTx(ctx, txToSign)
+	if err != nil {
+		if appErr, ok := err.(errors.Error); ok {
+			return "", appErr
+		}
 		return "", errors.INTERNAL_ERROR.New("something went wrong, please retry").
 			WithInternalCause(fmt.Errorf("failed to cosign tx: %w", err))
 	}
@@ -167,7 +177,7 @@ func (s *service) lockUtxos(
 		if terrors.Is(err, ports.ErrUtxosAlreadyExist) {
 			return errors.INVALID_ARK_PSBT.New(
 				"one or more inputs already co-signed: %s",
-				strings.Join(outpointsToString(inputsToCosign), ", "),
+				strings.Join(toStrings(inputsToCosign), ", "),
 			)
 		}
 		return errors.INTERNAL_ERROR.New("something went wrong, please retry").
@@ -195,7 +205,7 @@ func (s *service) lockUtxos(
 	}
 	if len(alreadySigned) > 0 {
 		return errors.INVALID_ARK_PSBT.New(
-			"inputs already signed: %s", strings.Join(outpointsToString(inputsToCosign), ", "),
+			"inputs already signed: %s", strings.Join(toStrings(inputsToCosign), ", "),
 		).WithMetadata(errors.PsbtMetadata{Tx: tx})
 	}
 
@@ -217,7 +227,7 @@ func (s *service) lockUtxos(
 	if len(spentOffchain) > 0 {
 		return errors.INVALID_ARK_PSBT.New(
 			"inputs already spent offchain: %s",
-			strings.Join(outpointsToString(spentOffchain), ", "),
+			strings.Join(toStrings(spentOffchain), ", "),
 		).WithMetadata(errors.PsbtMetadata{Tx: tx})
 	}
 
@@ -233,7 +243,7 @@ func (s *service) lockUtxos(
 	if len(intents) > 0 {
 		return errors.INVALID_ARK_PSBT.New(
 			"inputs already registered in intents queue: %s",
-			strings.Join(outpointsToString(intents), ", "),
+			strings.Join(toStrings(intents), ", "),
 		).WithMetadata(errors.PsbtMetadata{Tx: tx})
 	}
 
@@ -277,7 +287,7 @@ func (s *service) lockUtxos(
 	if len(checkpointTxs) > 0 {
 		return errors.INVALID_ARK_PSBT.New(
 			"one or more inputs are checkpoint outputs: %s",
-			strings.Join(outpointsToString(inputsToCosign), ", "),
+			strings.Join(toStrings(inputsToCosign), ", "),
 		).WithMetadata(errors.PsbtMetadata{Tx: tx})
 	}
 
@@ -318,13 +328,26 @@ func (s *service) validateOnchainTx(
 	spendingTxid := ptx.UnsignedTx.TxID()
 	// Allow cosigning with any known signer pubkey, included those deprecated and passed the
 	// cutoff date.
-	signerPubkeys := []*btcec.PublicKey{settings.SignerPubkey}
-	for _, signer := range settings.DeprecatedSignerPubkeys {
-		signerPubkeys = append(signerPubkeys, signer.PubKey)
+	signerPubkeys := allSignerPubkeys(settings)
+	// A forfeit leaf may name the signer tweaked by a script of the emulator packet.
+	packet, err := arkade.FindEmulatorPacket(ptx.UnsignedTx)
+	if err != nil {
+		return nil, nil, errors.INVALID_ARK_PSBT.New("invalid emulator packet: %w", err).
+			WithMetadata(errors.PsbtMetadata{Tx: tx})
 	}
-	signers := make(map[string]struct{}, len(signerPubkeys))
-	for _, signer := range signerPubkeys {
-		signers[hex.EncodeToString(schnorr.SerializePubKey(signer))] = struct{}{}
+	tweakedKeysByHash := make(map[string][]*btcec.PublicKey, len(packet))
+	tweakedKeysByInput := make(map[int][]*btcec.PublicKey, len(packet))
+	allKeys := slices.Clone(signerPubkeys)
+	for _, entry := range packet {
+		hash := arkade.ArkadeScriptHash(entry.Script)
+		hashKey := string(hash)
+		if _, ok := tweakedKeysByHash[hashKey]; !ok {
+			keys := tweakedPubkeys(signerPubkeys, [][]byte{hash})
+			tweakedKeysByHash[hashKey] = keys
+			allKeys = append(allKeys, keys...)
+		}
+		// The packet parser rejects duplicate input indexes.
+		tweakedKeysByInput[int(entry.Vin)] = tweakedKeysByHash[hashKey]
 	}
 
 	// An unrolled vtxo is locked by a vtxo script, whose exit delay is validated against the
@@ -358,8 +381,11 @@ func (s *service) validateOnchainTx(
 			return nil, nil, errors.INVALID_ARK_PSBT.New("missing prevout for input %d", i).
 				WithMetadata(errors.PsbtMetadata{Tx: tx})
 		}
-		// Reject unsigned inputs.
-		if isUnsignedInput(input) {
+		// An arkade-only leaf needs no user signature; its covenant authorizes the spend.
+		arkadeOnly := len(input.TaprootLeafScript) == 1 && arkadeOnlyLeaf(
+			input.TaprootLeafScript[0].Script, signerPubkeys, tweakedKeysByInput[i],
+		)
+		if isUnsignedInput(input) && !arkadeOnly {
 			return nil, nil, errors.INVALID_ARK_PSBT.New("missing signatures for input %d", i).
 				WithMetadata(errors.PsbtMetadata{Tx: tx})
 		}
@@ -372,8 +398,8 @@ func (s *service) validateOnchainTx(
 		}
 		sumOfInputs += prevout.Value
 
-		// Skip non-taproot inputs.
-		if len(input.TaprootScriptSpendSig) <= 0 {
+		// Include unsigned arkade-only leaves alongside signed script-path inputs.
+		if len(input.TaprootScriptSpendSig) <= 0 && !arkadeOnly {
 			continue
 		}
 
@@ -436,29 +462,21 @@ func (s *service) validateOnchainTx(
 			if err != nil || !bytes.Equal(closureScript, leaf.Script) {
 				continue
 			}
-			switch c := closure.(type) {
-			case *script.MultisigClosure:
-				leafKeys = c.PubKeys
-			case *script.CLTVMultisigClosure:
-				leafKeys = c.PubKeys
-			case *script.ConditionMultisigClosure:
-				leafKeys = c.PubKeys
-			}
+			leafKeys = script.ClosureKeys(closure)
 			break
 		}
-		signerKeyFound := false
+		// Only the scripts naming this input tweak its keys.
+		inputKeys := append(tweakedKeysByInput[i], signerPubkeys...)
+		ours := 0
 		for _, key := range leafKeys {
-			if _, ok := signers[hex.EncodeToString(schnorr.SerializePubKey(key))]; !ok {
-				continue
+			if containsPubkey(inputKeys, key) {
+				ours++
 			}
-			signerKeyFound = true
-			break
 		}
 		// Skip inputs that don't require our signature.
-		if !signerKeyFound {
+		if ours == 0 {
 			continue
 		}
-
 		// Reject inputs with duplicated pubkeys in the collaborative closure.
 		seen := make(map[string]struct{})
 		for _, key := range leafKeys {
@@ -470,18 +488,18 @@ func (s *service) validateOnchainTx(
 			).WithMetadata(errors.PsbtMetadata{Tx: tx})
 		}
 
-		// Reject inputs that don't have at least 2 cosigners.
-		if len(leafKeys) < 2 {
+		// Only an arkade covenant may authorize a spend without another signer.
+		if len(leafKeys) < 2 && !arkadeOnly {
 			return nil, nil, errors.INVALID_ARK_PSBT.New(
 				"spending leaf of input %d must include at least another signer", i,
 			).WithMetadata(errors.PsbtMetadata{Tx: tx})
 		}
 
 		// Reject inputs that miss other signatures than just ours, we must be the last signer.
-		if len(input.TaprootScriptSpendSig) != len(leafKeys)-1 {
+		if len(input.TaprootScriptSpendSig) != len(leafKeys)-ours {
 			return nil, nil, errors.INVALID_ARK_PSBT.New(
 				"missing signatures for input %d: expected %d, got %d",
-				i, len(leafKeys)-1, len(input.TaprootScriptSpendSig),
+				i, len(leafKeys)-ours, len(input.TaprootScriptSpendSig),
 			).WithMetadata(errors.PsbtMetadata{Tx: tx})
 		}
 		// Reject inputs that don't have sighash type ALL or DEFAULT, our signature must commit to
@@ -502,7 +520,8 @@ func (s *service) validateOnchainTx(
 				).WithMetadata(errors.PsbtMetadata{Tx: tx})
 			}
 			pubkey := hex.EncodeToString(sig.XOnlyPubKey)
-			if _, ok := signers[pubkey]; ok {
+			sigKey, err := schnorr.ParsePubKey(sig.XOnlyPubKey)
+			if err == nil && containsPubkey(allKeys, sigKey) {
 				return nil, nil, errors.INVALID_ARK_PSBT.New(
 					"input %d includes a signature that commits to signer pubkey %s", i, pubkey,
 				).WithMetadata(errors.PsbtMetadata{Tx: tx})
@@ -532,16 +551,29 @@ func (s *service) validateOnchainTx(
 		if _, ok := unrolledVtxos[outpoints[i]]; ok {
 			minExitDelay = settings.UnilateralExitDelay
 		}
-		validScript := false
-		for _, signer := range signerPubkeys {
-			if err := vtxoScript.Validate(
-				signer, minExitDelay, settings.AllowCSVBlockType(),
-			); err == nil {
-				validScript = true
+		// Leaves the input does not spend may name the signer tweaked by a revealed hash.
+		revealed, err := txutils.GetArkPsbtFields(ptx, i, txutils.ArkadeTweakField)
+		if err != nil {
+			return nil, nil, errors.INVALID_ARK_PSBT.New(
+				"invalid arkade tweaks on input %d: %w", i, err,
+			).WithMetadata(errors.PsbtMetadata{Tx: tx})
+		}
+		revealedHashes := slices.Concat(revealed...)
+		valid := false
+		for signerIndex, signer := range signerPubkeys {
+			signerTweakedKeys := tweakedPubkeys([]*btcec.PublicKey{signer}, revealedHashes)
+			if len(tweakedKeysByInput[i]) > 0 {
+				// Tweaked keys follow signerPubkeys order.
+				signerTweakedKeys = append(signerTweakedKeys, tweakedKeysByInput[i][signerIndex])
+			}
+			if vtxoScript.Validate(
+				signer, minExitDelay, settings.AllowCSVBlockType(), signerTweakedKeys...,
+			) == nil {
+				valid = true
 				break
 			}
 		}
-		if !validScript {
+		if !valid {
 			return nil, nil, errors.INVALID_ARK_PSBT.New(
 				"invalid vtxo script for input %d", i,
 			).WithMetadata(errors.PsbtMetadata{Tx: tx})
@@ -583,6 +615,22 @@ func (s *service) validateOnchainTx(
 		txsToCheckConfirmed[ptx.UnsignedTx.TxIn[i].PreviousOutPoint.Hash.String()] = struct{}{}
 	}
 
+	// The signer signs every leaf naming its keys, so a skipped input must name none.
+	for i, input := range ptx.Inputs {
+		if slices.Contains(inputIndexes, i) {
+			continue
+		}
+		for _, leaf := range input.TaprootLeafScript {
+			for _, key := range allKeys {
+				if bytes.Contains(leaf.Script, schnorr.SerializePubKey(key)) {
+					return nil, nil, errors.INVALID_ARK_PSBT.New(
+						"input %d names the signer key but is not cosignable", i,
+					).WithMetadata(errors.PsbtMetadata{Tx: tx})
+				}
+			}
+		}
+	}
+
 	if len(inputsToCosign) == 0 {
 		return nil, nil, errors.INVALID_ARK_PSBT.New("tx has no inputs to cosign").
 			WithMetadata(errors.PsbtMetadata{Tx: tx})
@@ -604,7 +652,7 @@ func (s *service) validateOnchainTx(
 	// it, but only after our signature is made and the utxos reserved, so anyone knowing an
 	// outpoint could burn a signer call and lock the utxos of somebody else for a moment.
 	// Foreign inputs are left out of the check, they are the client's business.
-	if err := verifyCosignersSigs(ptx, inputIndexes, signerPubkeys); err != nil {
+	if err := verifyCosignersSigs(ptx, inputIndexes, allKeys); err != nil {
 		return nil, nil, errors.INVALID_ARK_PSBT.New("invalid signatures: %w", err).
 			WithMetadata(errors.PsbtMetadata{Tx: tx})
 	}
@@ -640,6 +688,19 @@ func (s *service) validateOnchainTx(
 			!bytes.Equal(prevout.PkScript, input.WitnessUtxo.PkScript) {
 			return nil, nil, errors.INVALID_ARK_PSBT.New("prevout mismatch for input %d", i).
 				WithMetadata(errors.PsbtMetadata{Tx: tx})
+		}
+		// The emulator introspects the funding tx of every input when executing arkade scripts.
+		if len(packet) > 0 {
+			if err := txutils.SetArkPsbtField(
+				ptx,
+				i,
+				arkade.PrevoutTxField,
+				*fundingTx,
+			); err != nil {
+				return nil, nil, errors.INTERNAL_ERROR.New(
+					"failed to set prevout tx for input %d: %w", i, err,
+				)
+			}
 		}
 	}
 
@@ -813,20 +874,12 @@ func isUnsignedInput(input psbt.PInput) bool {
 		len(input.PartialSigs) <= 0
 }
 
-func outpointsToString(list []domain.Outpoint) []string {
-	outpoints := make([]string, 0, len(list))
+func toStrings[T fmt.Stringer](list []T) []string {
+	strs := make([]string, 0, len(list))
 	for _, l := range list {
-		outpoints = append(outpoints, l.String())
+		strs = append(strs, l.String())
 	}
-	return outpoints
-}
-
-func utxosToString(list []domain.Utxo) []string {
-	outpoints := make([]string, 0, len(list))
-	for _, l := range list {
-		outpoints = append(outpoints, l.String())
-	}
-	return outpoints
+	return strs
 }
 
 type inputExitDelay struct {

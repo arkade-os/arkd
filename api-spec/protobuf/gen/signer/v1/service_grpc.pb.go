@@ -19,9 +19,12 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	SignerService_GetStatus_FullMethodName       = "/signer.v1.SignerService/GetStatus"
-	SignerService_GetPubkey_FullMethodName       = "/signer.v1.SignerService/GetPubkey"
-	SignerService_SignTransaction_FullMethodName = "/signer.v1.SignerService/SignTransaction"
+	SignerService_GetStatus_FullMethodName             = "/signer.v1.SignerService/GetStatus"
+	SignerService_GetPubkey_FullMethodName             = "/signer.v1.SignerService/GetPubkey"
+	SignerService_SignOffchainTx_FullMethodName        = "/signer.v1.SignerService/SignOffchainTx"
+	SignerService_SignIntent_FullMethodName            = "/signer.v1.SignerService/SignIntent"
+	SignerService_SignBatchFinalization_FullMethodName = "/signer.v1.SignerService/SignBatchFinalization"
+	SignerService_SignOnchainTx_FullMethodName         = "/signer.v1.SignerService/SignOnchainTx"
 )
 
 // SignerServiceClient is the client API for SignerService service.
@@ -32,7 +35,15 @@ const (
 type SignerServiceClient interface {
 	GetStatus(ctx context.Context, in *GetStatusRequest, opts ...grpc.CallOption) (*GetStatusResponse, error)
 	GetPubkey(ctx context.Context, in *GetPubkeyRequest, opts ...grpc.CallOption) (*GetPubkeyResponse, error)
-	SignTransaction(ctx context.Context, in *SignTransactionRequest, opts ...grpc.CallOption) (*SignTransactionResponse, error)
+	// SignOffchainTx runs the arkade scripts it owns, then signs the ark and checkpoint txs.
+	SignOffchainTx(ctx context.Context, in *SignOffchainTxRequest, opts ...grpc.CallOption) (*SignOffchainTxResponse, error)
+	// SignIntent runs the arkade scripts it owns, then signs the proof tx.
+	SignIntent(ctx context.Context, in *SignIntentRequest, opts ...grpc.CallOption) (*SignIntentResponse, error)
+	// SignBatchFinalization runs the arkade scripts of the intents, then signs the forfeit
+	// txs and the boarding inputs of the commitment tx.
+	SignBatchFinalization(ctx context.Context, in *SignBatchFinalizationRequest, opts ...grpc.CallOption) (*SignBatchFinalizationResponse, error)
+	// SignOnchainTx runs the arkade scripts it owns, then signs the tx.
+	SignOnchainTx(ctx context.Context, in *SignOnchainTxRequest, opts ...grpc.CallOption) (*SignOnchainTxResponse, error)
 }
 
 type signerServiceClient struct {
@@ -63,10 +74,40 @@ func (c *signerServiceClient) GetPubkey(ctx context.Context, in *GetPubkeyReques
 	return out, nil
 }
 
-func (c *signerServiceClient) SignTransaction(ctx context.Context, in *SignTransactionRequest, opts ...grpc.CallOption) (*SignTransactionResponse, error) {
+func (c *signerServiceClient) SignOffchainTx(ctx context.Context, in *SignOffchainTxRequest, opts ...grpc.CallOption) (*SignOffchainTxResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(SignTransactionResponse)
-	err := c.cc.Invoke(ctx, SignerService_SignTransaction_FullMethodName, in, out, cOpts...)
+	out := new(SignOffchainTxResponse)
+	err := c.cc.Invoke(ctx, SignerService_SignOffchainTx_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *signerServiceClient) SignIntent(ctx context.Context, in *SignIntentRequest, opts ...grpc.CallOption) (*SignIntentResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(SignIntentResponse)
+	err := c.cc.Invoke(ctx, SignerService_SignIntent_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *signerServiceClient) SignBatchFinalization(ctx context.Context, in *SignBatchFinalizationRequest, opts ...grpc.CallOption) (*SignBatchFinalizationResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(SignBatchFinalizationResponse)
+	err := c.cc.Invoke(ctx, SignerService_SignBatchFinalization_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *signerServiceClient) SignOnchainTx(ctx context.Context, in *SignOnchainTxRequest, opts ...grpc.CallOption) (*SignOnchainTxResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(SignOnchainTxResponse)
+	err := c.cc.Invoke(ctx, SignerService_SignOnchainTx_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -81,7 +122,15 @@ func (c *signerServiceClient) SignTransaction(ctx context.Context, in *SignTrans
 type SignerServiceServer interface {
 	GetStatus(context.Context, *GetStatusRequest) (*GetStatusResponse, error)
 	GetPubkey(context.Context, *GetPubkeyRequest) (*GetPubkeyResponse, error)
-	SignTransaction(context.Context, *SignTransactionRequest) (*SignTransactionResponse, error)
+	// SignOffchainTx runs the arkade scripts it owns, then signs the ark and checkpoint txs.
+	SignOffchainTx(context.Context, *SignOffchainTxRequest) (*SignOffchainTxResponse, error)
+	// SignIntent runs the arkade scripts it owns, then signs the proof tx.
+	SignIntent(context.Context, *SignIntentRequest) (*SignIntentResponse, error)
+	// SignBatchFinalization runs the arkade scripts of the intents, then signs the forfeit
+	// txs and the boarding inputs of the commitment tx.
+	SignBatchFinalization(context.Context, *SignBatchFinalizationRequest) (*SignBatchFinalizationResponse, error)
+	// SignOnchainTx runs the arkade scripts it owns, then signs the tx.
+	SignOnchainTx(context.Context, *SignOnchainTxRequest) (*SignOnchainTxResponse, error)
 }
 
 // UnimplementedSignerServiceServer should be embedded to have
@@ -97,8 +146,17 @@ func (UnimplementedSignerServiceServer) GetStatus(context.Context, *GetStatusReq
 func (UnimplementedSignerServiceServer) GetPubkey(context.Context, *GetPubkeyRequest) (*GetPubkeyResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetPubkey not implemented")
 }
-func (UnimplementedSignerServiceServer) SignTransaction(context.Context, *SignTransactionRequest) (*SignTransactionResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method SignTransaction not implemented")
+func (UnimplementedSignerServiceServer) SignOffchainTx(context.Context, *SignOffchainTxRequest) (*SignOffchainTxResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method SignOffchainTx not implemented")
+}
+func (UnimplementedSignerServiceServer) SignIntent(context.Context, *SignIntentRequest) (*SignIntentResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method SignIntent not implemented")
+}
+func (UnimplementedSignerServiceServer) SignBatchFinalization(context.Context, *SignBatchFinalizationRequest) (*SignBatchFinalizationResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method SignBatchFinalization not implemented")
+}
+func (UnimplementedSignerServiceServer) SignOnchainTx(context.Context, *SignOnchainTxRequest) (*SignOnchainTxResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method SignOnchainTx not implemented")
 }
 func (UnimplementedSignerServiceServer) testEmbeddedByValue() {}
 
@@ -156,20 +214,74 @@ func _SignerService_GetPubkey_Handler(srv interface{}, ctx context.Context, dec 
 	return interceptor(ctx, in, info, handler)
 }
 
-func _SignerService_SignTransaction_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(SignTransactionRequest)
+func _SignerService_SignOffchainTx_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SignOffchainTxRequest)
 	if err := dec(in); err != nil {
 		return nil, err
 	}
 	if interceptor == nil {
-		return srv.(SignerServiceServer).SignTransaction(ctx, in)
+		return srv.(SignerServiceServer).SignOffchainTx(ctx, in)
 	}
 	info := &grpc.UnaryServerInfo{
 		Server:     srv,
-		FullMethod: SignerService_SignTransaction_FullMethodName,
+		FullMethod: SignerService_SignOffchainTx_FullMethodName,
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(SignerServiceServer).SignTransaction(ctx, req.(*SignTransactionRequest))
+		return srv.(SignerServiceServer).SignOffchainTx(ctx, req.(*SignOffchainTxRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _SignerService_SignIntent_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SignIntentRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SignerServiceServer).SignIntent(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: SignerService_SignIntent_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SignerServiceServer).SignIntent(ctx, req.(*SignIntentRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _SignerService_SignBatchFinalization_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SignBatchFinalizationRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SignerServiceServer).SignBatchFinalization(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: SignerService_SignBatchFinalization_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SignerServiceServer).SignBatchFinalization(ctx, req.(*SignBatchFinalizationRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _SignerService_SignOnchainTx_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SignOnchainTxRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SignerServiceServer).SignOnchainTx(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: SignerService_SignOnchainTx_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SignerServiceServer).SignOnchainTx(ctx, req.(*SignOnchainTxRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -190,8 +302,20 @@ var SignerService_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _SignerService_GetPubkey_Handler,
 		},
 		{
-			MethodName: "SignTransaction",
-			Handler:    _SignerService_SignTransaction_Handler,
+			MethodName: "SignOffchainTx",
+			Handler:    _SignerService_SignOffchainTx_Handler,
+		},
+		{
+			MethodName: "SignIntent",
+			Handler:    _SignerService_SignIntent_Handler,
+		},
+		{
+			MethodName: "SignBatchFinalization",
+			Handler:    _SignerService_SignBatchFinalization_Handler,
+		},
+		{
+			MethodName: "SignOnchainTx",
+			Handler:    _SignerService_SignOnchainTx_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

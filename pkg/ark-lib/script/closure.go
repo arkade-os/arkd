@@ -29,6 +29,21 @@ type MultisigClosure struct {
 	Type    MultisigType
 }
 
+// Keys returns the keys the closure requires a signature from, promoted to
+// every closure embedding MultisigClosure.
+func (f *MultisigClosure) Keys() []*btcec.PublicKey {
+	return f.PubKeys
+}
+
+// ClosureKeys returns the keys a multisig-based closure requires a signature
+// from, nil for any other closure.
+func ClosureKeys(closure Closure) []*btcec.PublicKey {
+	if c, ok := closure.(interface{ Keys() []*btcec.PublicKey }); ok {
+		return c.Keys()
+	}
+	return nil
+}
+
 func DecodeClosure(script []byte) (Closure, error) {
 	if len(script) == 0 {
 		return nil, fmt.Errorf("cannot decode empty script")

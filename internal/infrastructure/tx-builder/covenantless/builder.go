@@ -50,18 +50,18 @@ func (b *txBuilder) GetTxid(tx string) (string, error) {
 }
 
 func (b *txBuilder) VerifyVtxoTapscriptSigs(
-	tx string, mustIncludeSignerSig bool,
+	tx string, mustIncludeSignerSig bool, signerKeys ...*btcec.PublicKey,
 ) (bool, *psbt.Packet, error) {
 	ptx, err := psbt.NewFromRawBytes(strings.NewReader(tx), true)
 	if err != nil {
 		return false, nil, err
 	}
 
-	return b.verifyTapscriptPartialSigs(ptx, mustIncludeSignerSig)
+	return b.verifyTapscriptPartialSigs(ptx, mustIncludeSignerSig, signerKeys)
 }
 
 func (b *txBuilder) verifyTapscriptPartialSigs(
-	ptx *psbt.Packet, mustIncludeSignerSig bool,
+	ptx *psbt.Packet, mustIncludeSignerSig bool, signerKeys []*btcec.PublicKey,
 ) (bool, *psbt.Packet, error) {
 	signerPubkey, err := b.signer.GetPubkey(context.Background())
 	if err != nil {
@@ -79,6 +79,9 @@ func (b *txBuilder) verifyTapscriptPartialSigs(
 		return false, nil, err
 	}
 	signerPubkeysHex := map[string]struct{}{signerPubkeyHex: {}}
+	for _, k := range signerKeys {
+		signerPubkeysHex[hex.EncodeToString(schnorr.SerializePubKey(k))] = struct{}{}
+	}
 	for _, k := range deprecatedSignerPubkeys {
 		signerPubkeysHex[hex.EncodeToString(schnorr.SerializePubKey(k.PubKey))] = struct{}{}
 	}
@@ -329,12 +332,6 @@ func (b *txBuilder) VerifyAndRebuildForfeitTxs(
 					vtxoInputIndex = 1 - i
 					vtxoInput = tx.UnsignedTx.TxIn[vtxoInputIndex]
 					connectorInput = tx.UnsignedTx.TxIn[i]
-
-					if len(tx.Inputs[vtxoInputIndex].TaprootScriptSpendSig) <= 0 {
-						return nil, fmt.Errorf(
-							"missing taproot script spend sig for vtxo input, invalid forfeit tx",
-						)
-					}
 
 					if len(tx.Inputs[vtxoInputIndex].TaprootLeafScript) <= 0 {
 						return nil, fmt.Errorf(
@@ -1101,7 +1098,7 @@ func (b *txBuilder) createCommitmentTx(
 }
 
 func (b *txBuilder) VerifyBoardingTapscriptSigs(
-	txToVerify, commitmentTx string,
+	txToVerify, commitmentTx string, signerKeys ...*btcec.PublicKey,
 ) (map[uint32]ports.SignedBoardingInput, error) {
 	ptx, err := psbt.NewFromRawBytes(strings.NewReader(txToVerify), true)
 	if err != nil {
@@ -1142,6 +1139,7 @@ func (b *txBuilder) VerifyBoardingTapscriptSigs(
 	}
 	skipPubkeys := make([]*btcec.PublicKey, 0, len(deprecatedSignerPubkeys)+1)
 	skipPubkeys = append(skipPubkeys, signerPubkey)
+	skipPubkeys = append(skipPubkeys, signerKeys...)
 	for _, key := range deprecatedSignerPubkeys {
 		skipPubkeys = append(skipPubkeys, key.PubKey)
 	}

@@ -18,7 +18,7 @@ type nilPacketTxBuilder struct {
 }
 
 func (b nilPacketTxBuilder) VerifyVtxoTapscriptSigs(
-	tx string, mustIncludeSignerSig bool,
+	tx string, mustIncludeSignerSig bool, _ ...*btcec.PublicKey,
 ) (bool, *psbt.Packet, error) {
 	return false, nil, fmt.Errorf("invalid control block")
 }
@@ -28,7 +28,7 @@ func TestVerifyAndRebuildForfeitTxsSigsSurvivesNilPacket(t *testing.T) {
 
 	require.NotPanics(t, func() {
 		convictions := s.verifyForfeitTxsSigs(
-			context.Background(), "round-id", []string{"not-a-psbt"}, nil,
+			context.Background(), "round-id", []string{"not-a-psbt"}, nil, &tweakedLeaves{},
 		)
 		// extraction failed, so there is no vtxo to attribute a crime to
 		require.Empty(t, convictions)

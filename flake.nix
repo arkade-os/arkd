@@ -27,6 +27,7 @@
             ./cmd/arkd-signer
             ./pkg/ark-lib
             ./pkg/arkd-signer
+            ./pkg/errors
           ];
         };
 
@@ -37,7 +38,7 @@
         subPackages = [ "cmd/arkd-signer" ];
 
         proxyVendor = true;
-        vendorHash = "sha256-Bs5lZ3TKyvblchaODfF9sSP/LzHsMTlXJc2nmUDEQYU=";
+        vendorHash = "sha256-ciUG2hzCna37O6jKsFM/4nEomg9SGX+0jMrCNJYornc=";
 
         env.CGO_ENABLED = "0";
         ldflags = [

@@ -19,6 +19,7 @@ import (
 	"github.com/arkade-os/arkd/pkg/ark-lib/txutils"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/psbt/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	log "github.com/sirupsen/logrus"
@@ -161,47 +162,39 @@ func decodeTx(offchainTx domain.OffchainTx) (string, []domain.Outpoint, []domain
 	return txid, ins, outs, nil
 }
 
-// acceptedSignerPubkeys returns the current signer pubkey plus the deprecated ones
-// whose cutoff date has not passed yet at the given time.
-func acceptedSignerPubkeys(
-	current *btcec.PublicKey, deprecated []ports.DeprecatedSignerPubkey, now time.Time,
-) []*btcec.PublicKey {
-	pubkeys := make([]*btcec.PublicKey, 0, len(deprecated)+1)
-	pubkeys = append(pubkeys, current)
-	for _, key := range deprecated {
-		if isPastCutoff(key, now) {
-			continue
-		}
-		pubkeys = append(pubkeys, key.PubKey)
-	}
-	return pubkeys
-}
-
 func isPastCutoff(key ports.DeprecatedSignerPubkey, now time.Time) bool {
 	return !key.CutoffDate.IsZero() && now.After(key.CutoffDate)
 }
 
-// validateVtxoScriptForSigners accepts the script if it validates against the current
-// signer pubkey or any deprecated one whose cutoff date has not passed yet.
 func validateVtxoScriptForSigners(
 	v script.VtxoScript, current *btcec.PublicKey, deprecated []ports.DeprecatedSignerPubkey,
 	now time.Time, minLocktime arklib.RelativeLocktime, blockTypeAllowed bool,
+	arkadeHashes ...[]byte,
 ) error {
-	var err error
-	for _, signer := range acceptedSignerPubkeys(current, deprecated, now) {
-		if err = v.Validate(signer, minLocktime, blockTypeAllowed); err == nil {
-			return nil
-		}
-	}
+	pubkeys := make([]*btcec.PublicKey, 0, len(deprecated)+1)
+	pubkeys = append(pubkeys, current)
 	for _, key := range deprecated {
 		if !isPastCutoff(key, now) {
+			pubkeys = append(pubkeys, key.PubKey)
 			continue
 		}
-		if v.Validate(key.PubKey, minLocktime, blockTypeAllowed) == nil {
+		if v.Validate(
+			key.PubKey, minLocktime, blockTypeAllowed,
+			tweakedPubkeys([]*btcec.PublicKey{key.PubKey}, arkadeHashes)...,
+		) == nil {
 			return fmt.Errorf(
 				"%x is a deprecated key since %s",
 				key.PubKey.SerializeCompressed(), key.CutoffDate.Format(time.RFC3339),
 			)
+		}
+	}
+	var err error
+	for _, signer := range pubkeys {
+		if err = v.Validate(
+			signer, minLocktime, blockTypeAllowed,
+			tweakedPubkeys([]*btcec.PublicKey{signer}, arkadeHashes)...,
+		); err == nil {
+			return nil
 		}
 	}
 	return err
@@ -211,6 +204,7 @@ func newBoardingInput(
 	tx wire.MsgTx, input ports.Input, signerPubkey *btcec.PublicKey,
 	deprecatedSigners []ports.DeprecatedSignerPubkey, now time.Time,
 	boardingExitDelay arklib.RelativeLocktime, blockTypeCSVAllowed bool,
+	arkadeHashes ...[]byte,
 ) (*ports.BoardingInput, error) {
 	if len(tx.TxOut) <= int(input.VOut) {
 		return nil, fmt.Errorf("output index out of range [0, %d]", len(tx.TxOut)-1)
@@ -242,7 +236,7 @@ func newBoardingInput(
 
 	if err := validateVtxoScriptForSigners(
 		boardingScript, signerPubkey, deprecatedSigners, now,
-		boardingExitDelay, blockTypeCSVAllowed,
+		boardingExitDelay, blockTypeCSVAllowed, arkadeHashes...,
 	); err != nil {
 		return nil, fmt.Errorf("invalid boarding utxo taproot tree: %w", err)
 	}
@@ -710,4 +704,16 @@ func locktimeTillExitDelay(
 		Unix() -
 		confirmedAt.Time
 	return max(locktime.Seconds()-elapsed, 0), nil
+}
+
+func vtxosExpiries(vtxos []domain.Vtxo) (map[wire.OutPoint]int64, error) {
+	expiries := make(map[wire.OutPoint]int64, len(vtxos))
+	for _, vtxo := range vtxos {
+		hash, err := chainhash.NewHashFromStr(vtxo.Txid)
+		if err != nil {
+			return nil, err
+		}
+		expiries[wire.OutPoint{Hash: *hash, Index: vtxo.VOut}] = vtxo.ExpiresAt
+	}
+	return expiries, nil
 }

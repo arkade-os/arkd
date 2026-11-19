@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	builtinerrors "errors"
 	"fmt"
+	"maps"
 	"math"
 	"runtime"
 	"slices"
@@ -28,6 +29,8 @@ import (
 	"github.com/arkade-os/arkd/pkg/ark-lib/txsigner"
 	"github.com/arkade-os/arkd/pkg/ark-lib/txutils"
 	"github.com/arkade-os/arkd/pkg/errors"
+	"github.com/arkade-os/emulator/pkg/arkade"
+	"github.com/arkade-os/emulator/pkg/emulator"
 	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/btcec/v2"
@@ -739,6 +742,14 @@ func (s *service) SubmitOffchainTx(
 	// index by ark input index for asset packet validation
 	assetInputs := make(map[int][]domain.AssetDenomination)
 
+	// a forfeit leaf may name the signer tweaked by a script of the emulator packet or by a
+	// hash an input reveals
+	arkadeHashes, hashErr := tweakHashes(arkPtx)
+	if hashErr != nil {
+		return nil, errors.INVALID_ARK_PSBT.Wrap(hashErr).
+			WithMetadata(errors.PsbtMetadata{Tx: signedArkTx})
+	}
+
 	// Loop over the inputs of the given ark tx to ensure the order of inputs is preserved when
 	// rebuilding the txs.
 	for inputIndex, in := range arkPtx.UnsignedTx.TxIn {
@@ -878,6 +889,7 @@ func (s *service) SubmitOffchainTx(
 		if err := validateVtxoScriptForSigners(
 			vtxoScript, settings.SignerPubkey, settings.DeprecatedSignerPubkeys,
 			time.Now(), minAllowedExitDelay, settings.AllowCSVBlockType(),
+			arkadeHashes[inputIndex]...,
 		); err != nil {
 			return nil, errors.INVALID_VTXO_SCRIPT.Wrap(err).
 				WithMetadata(errors.InvalidVtxoScriptMetadata{Tapscripts: taptree})
@@ -1057,9 +1069,22 @@ func (s *service) SubmitOffchainTx(
 		})
 	}
 
-	// iterate over the ark tx inputs and verify that the user signed a collaborative path
+	// every input must spend a collaborative path signed by the user, or an arkade-only one:
+	// packet keys only, a revealed hash never waives a signature
 	signerXOnlyPubkey := schnorr.SerializePubKey(signerPubkey)
+	signerPubkeys := allSignerPubkeys(settings)
+	arkadeKeysByVin, keysErr := arkadeKeysByInput(arkPtx, signerPubkeys, 0)
+	if keysErr != nil {
+		return nil, errors.INVALID_ARK_PSBT.Wrap(keysErr).
+			WithMetadata(errors.PsbtMetadata{Tx: signedArkTx})
+	}
+	arkadeKeys := slices.Concat(slices.Collect(maps.Values(arkadeKeysByVin))...)
 	for inputIndex, input := range arkPtx.Inputs {
+		if len(input.TaprootLeafScript) > 0 && arkadeOnlyLeaf(
+			input.TaprootLeafScript[0].Script, signerPubkeys, arkadeKeysByVin[inputIndex],
+		) {
+			continue
+		}
 		if len(input.TaprootScriptSpendSig) == 0 {
 			return nil, errors.INVALID_PSBT_INPUT.New(
 				"missing tapscript spend sig in ark tx input %d", inputIndex,
@@ -1194,22 +1219,84 @@ func (s *service) SubmitOffchainTx(
 		}
 	}
 
-	// verify the tapscript signatures
-	if valid, _, err := s.builder.VerifyVtxoTapscriptSigs(signedArkTx, false); err != nil {
+	unsignedRebuiltCheckpointTxs := make([]string, 0, len(rebuiltCheckpointTxs))
+	for _, rebuiltCheckpointTx := range rebuiltCheckpointTxs {
+		checkpointTxid := rebuiltCheckpointTx.UnsignedTx.TxID()
+		submitted := checkpointPsbts[checkpointTxid]
+		rebuiltCheckpointTx.Inputs[0].TaprootScriptSpendSig = submitted.Inputs[0].TaprootScriptSpendSig
+		unsignedCheckpointTx, err := rebuiltCheckpointTx.B64Encode()
+		if err != nil {
+			return nil, errors.INTERNAL_ERROR.New(
+				"failed to encode checkpoint tx: %w", err,
+			).WithMetadata(map[string]any{
+				"checkpoint_tx": rebuiltCheckpointTx,
+			})
+		}
+		if oneShot {
+			valid, _, err := s.builder.VerifyVtxoTapscriptSigs(
+				unsignedCheckpointTx, false, arkadeKeys...,
+			)
+			if err != nil {
+				return nil, errors.INVALID_SIGNATURE.New(
+					"invalid signature in checkpoint tx %s: %w", checkpointTxid, err,
+				).WithMetadata(errors.InvalidSignatureMetadata{Tx: unsignedCheckpointTx})
+			}
+			if !valid {
+				return nil, errors.INVALID_SIGNATURE.New(
+					"invalid signature in checkpoint tx %s", checkpointTxid,
+				).WithMetadata(errors.InvalidSignatureMetadata{Tx: unsignedCheckpointTx})
+			}
+		}
+		unsignedRebuiltCheckpointTxs = append(unsignedRebuiltCheckpointTxs, unsignedCheckpointTx)
+	}
+
+	vtxoExpiries, err := vtxosExpiries(spentVtxos)
+	if err != nil {
+		return nil, errors.INTERNAL_ERROR.New("failed to parse spent vtxos: %w", err)
+	}
+
+	// the arkade scripts introspect the txs funding the checkpoints
+	if len(arkadeKeys) > 0 {
+		prevouts := make(map[int]wire.OutPoint, len(arkPtx.UnsignedTx.TxIn))
+		for inputIndex, in := range arkPtx.UnsignedTx.TxIn {
+			checkpointPsbt := checkpointPsbts[in.PreviousOutPoint.Hash.String()]
+			prevouts[inputIndex] = checkpointPsbt.UnsignedTx.TxIn[0].PreviousOutPoint
+		}
+		if err := s.setPrevArkTxs(ctx, arkPtx, prevouts); err != nil {
+			log.WithError(err).Error("failed to set prev ark txs on ark tx")
+			return nil, errors.INTERNAL_ERROR.New("something went wrong")
+		}
+		if signedArkTx, err = arkPtx.B64Encode(); err != nil {
+			return nil, errors.INTERNAL_ERROR.New("failed to encode ark tx: %w", err)
+		}
+	}
+
+	fullySignedArkTx, signedRebuiltCheckpointTxs, err := s.signer.SignOffchainTx(
+		ctx, signedArkTx, unsignedRebuiltCheckpointTxs, vtxoExpiries,
+	)
+	if err != nil {
+		if appErr, ok := err.(errors.Error); ok {
+			return nil, appErr
+		}
+		return nil, errors.INTERNAL_ERROR.New("failed to sign ark tx: %w", err).
+			WithMetadata(map[string]any{
+				"ark_tx": signedArkTx,
+			})
+	}
+	if len(signedRebuiltCheckpointTxs) != len(rebuiltCheckpointTxs) {
+		return nil, errors.INTERNAL_ERROR.New(
+			"signer returned %d checkpoint txs, expected %d",
+			len(signedRebuiltCheckpointTxs), len(rebuiltCheckpointTxs),
+		)
+	}
+
+	// all signatures are required now that the signer signed
+	if valid, _, err := s.builder.VerifyVtxoTapscriptSigs(fullySignedArkTx, true); err != nil {
 		return nil, errors.INVALID_SIGNATURE.Wrap(err).
 			WithMetadata(errors.InvalidSignatureMetadata{Tx: signedArkTx})
 	} else if !valid {
 		return nil, errors.INVALID_SIGNATURE.New("invalid signature in ark tx %s", txid).
 			WithMetadata(errors.InvalidSignatureMetadata{Tx: signedArkTx})
-	}
-
-	// sign the ark tx
-	fullySignedArkTx, err := s.signer.SignTransaction(ctx, signedArkTx, nil)
-	if err != nil {
-		return nil, errors.INTERNAL_ERROR.New("failed to sign ark tx: %w", err).
-			WithMetadata(map[string]any{
-				"ark_tx": signedArkTx,
-			})
 	}
 
 	fullySignedArkPtx, err := psbt.NewFromRawBytes(strings.NewReader(fullySignedArkTx), true)
@@ -1242,33 +1329,8 @@ func (s *service) SubmitOffchainTx(
 	}
 
 	signedCheckpointTxsMap := make(map[string]string)
-	// sign the checkpoint txs
-	for _, rebuiltCheckpointTx := range rebuiltCheckpointTxs {
-		checkpointTxid := rebuiltCheckpointTx.UnsignedTx.TxID()
-		submitted := checkpointPsbts[checkpointTxid]
-		rebuiltCheckpointTx.Inputs[0].TaprootScriptSpendSig = submitted.Inputs[0].TaprootScriptSpendSig
-		checkpointTx, err := rebuiltCheckpointTx.B64Encode()
-		if err != nil {
-			return nil, errors.INTERNAL_ERROR.New(
-				"failed to encode checkpoint tx: %w", err,
-			).WithMetadata(map[string]any{
-				"checkpoint_tx": rebuiltCheckpointTx,
-			})
-		}
-		if oneShot {
-			valid, _, err := s.builder.VerifyVtxoTapscriptSigs(checkpointTx, false)
-			if err != nil || !valid {
-				return nil, errors.INVALID_SIGNATURE.New(
-					"invalid signature in checkpoint tx %s", checkpointTxid,
-				).WithMetadata(errors.InvalidSignatureMetadata{Tx: checkpointTx})
-			}
-		}
-		signedCheckpointTx, err := s.signer.SignTransaction(ctx, checkpointTx, nil)
-		if err != nil {
-			return nil, errors.INTERNAL_ERROR.New("failed to sign checkpoint tx: %w", err).
-				WithMetadata(map[string]any{"checkpoint_tx": rebuiltCheckpointTx})
-		}
-		signedCheckpointTxsMap[rebuiltCheckpointTx.UnsignedTx.TxID()] = signedCheckpointTx
+	for i, rebuiltCheckpointTx := range rebuiltCheckpointTxs {
+		signedCheckpointTxsMap[rebuiltCheckpointTx.UnsignedTx.TxID()] = signedRebuiltCheckpointTxs[i]
 	}
 
 	// Compute depth and parent markers from spent VTXOs for the accepted event.
@@ -1731,7 +1793,7 @@ func (s *service) GetPendingOffchainTxs(
 			WithMetadata(errors.InvalidIntentMessageMetadata{Message: message.BaseMessage})
 	}
 
-	if _, err := s.verifyIntentProof(proof, encodedMessage, settings); err != nil {
+	if _, err := s.verifyAndSignIntentProof(ctx, &proof, encodedMessage, settings); err != nil {
 		return nil, err
 	}
 
@@ -1935,9 +1997,17 @@ func (s *service) RegisterIntent(
 			WithMetadata(errors.InvalidIntentMessageMetadata{Message: message.BaseMessage})
 	}
 
-	encodedProof, appErr := s.verifyIntentProof(proof, encodedMessage, settings)
+	encodedProof, appErr := s.verifyAndSignIntentProof(ctx, &proof, encodedMessage, settings)
 	if appErr != nil {
 		return "", appErr
+	}
+	arkadeHashes, hashErr := tweakHashes(&proof.Packet)
+	if hashErr != nil {
+		return "", errors.INVALID_INTENT_PROOF.Wrap(hashErr).
+			WithMetadata(errors.InvalidIntentProofMetadata{
+				Proof:   encodedProof,
+				Message: encodedMessage,
+			})
 	}
 
 	seenOutpoints := make(map[wire.OutPoint]struct{})
@@ -2097,6 +2167,7 @@ func (s *service) RegisterIntent(
 				locktime:         locktime,
 				locktimeDisabled: locktimeDisabled,
 				witnessUtxo:      psbtInput.WitnessUtxo,
+				arkadeHashes:     arkadeHashes[i+1],
 			})
 
 			continue
@@ -2117,6 +2188,7 @@ func (s *service) RegisterIntent(
 				locktimeDisabled: locktimeDisabled,
 				witnessUtxo:      psbtInput.WitnessUtxo,
 				isUnrolledVtxo:   true,
+				arkadeHashes:     arkadeHashes[i+1],
 			})
 
 			// Also add to vtxoInputs for state tracking (settled after batch finalization)
@@ -2216,6 +2288,7 @@ func (s *service) RegisterIntent(
 			}
 			if err := s.validateVtxoInput(
 				tapscripts, vtxoTapKey, vtxo.CreatedAt, proofTxid, i+1, *settings,
+				arkadeHashes[i+1],
 			); err != nil {
 				return "", err
 			}
@@ -2589,7 +2662,7 @@ func (s *service) RegisterIntent(
 		if len(cosigningUtxos) > 0 {
 			return "", errors.INVALID_PSBT_INPUT.New(
 				"boarding input(s) being cosigned onchain: %s",
-				strings.Join(outpointsToString(cosigningUtxos), ", "),
+				strings.Join(toStrings(cosigningUtxos), ", "),
 			).WithMetadata(errors.InputMetadata{Txid: proofTxid})
 		}
 
@@ -2604,7 +2677,7 @@ func (s *service) RegisterIntent(
 		if len(cosignedUtxos) > 0 {
 			return "", errors.INVALID_PSBT_INPUT.New(
 				"boarding input(s) already cosigned onchain: %s",
-				strings.Join(utxosToString(cosignedUtxos), ", "),
+				strings.Join(toStrings(cosignedUtxos), ", "),
 			).WithMetadata(errors.InputMetadata{Txid: proofTxid})
 		}
 	}
@@ -2651,7 +2724,7 @@ func (s *service) RegisterIntent(
 		}
 		return "", errors.VTXO_NOT_FOUND.New("some vtxos not found").
 			WithMetadata(errors.VtxoNotFoundMetadata{
-				VtxoOutpoints: outpointsToString(pushedOutpoints),
+				VtxoOutpoints: toStrings(pushedOutpoints),
 				GotVtxos:      gotVtxos,
 			})
 	}
@@ -2725,22 +2798,16 @@ func (s *service) ConfirmRegistration(ctx context.Context, intentId string) erro
 	return nil
 }
 
-func (s *service) signForfeitTxs(
+func (s *service) signForfeitConnectors(
 	ctx context.Context, forfeitTxs []string,
 ) ([]domain.ForfeitTx, error) {
 	signed := make([]domain.ForfeitTx, 0, len(forfeitTxs))
-	for _, tx := range forfeitTxs {
-		// signer : sign vtxo input
-		signedTx, err := s.signer.SignTransaction(ctx, tx, nil)
-		if err != nil {
-			return nil, fmt.Errorf("failed to sign forfeit tx: %w", err)
-		}
+	for _, signedTx := range forfeitTxs {
 		ptx, err := psbt.NewFromRawBytes(strings.NewReader(signedTx), true)
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse signed forfeit tx: %w", err)
 		}
 
-		// wallet : sign connector input
 		connectorIndexes := make([]int, 0, 1)
 		for i, in := range ptx.Inputs {
 			if len(in.TaprootLeafScript) > 0 {
@@ -2806,6 +2873,64 @@ func (s *service) operatorXOnlyKeys(ctx context.Context) ([][]byte, error) {
 	return keys, nil
 }
 
+func (s *service) verifyForfeitTx(b64 string, leaves *tweakedLeaves) error {
+	ptx, err := psbt.NewFromRawBytes(strings.NewReader(b64), true)
+	if err != nil {
+		return fmt.Errorf("malformed forfeit psbt")
+	}
+	for i, in := range ptx.UnsignedTx.TxIn {
+		if _, err := leaves.check(in.PreviousOutPoint, ptx.Inputs[i]); err != nil {
+			return err
+		}
+	}
+	valid, _, err := s.builder.VerifyVtxoTapscriptSigs(b64, false, leaves.keys...)
+	if err != nil {
+		return fmt.Errorf(
+			"failed to verify signatures of forfeit tx %s: %w", ptx.UnsignedTx.TxID(), err,
+		)
+	}
+	if !valid {
+		return fmt.Errorf("forfeit tx %s carries an invalid signature", ptx.UnsignedTx.TxID())
+	}
+	return nil
+}
+
+func (s *service) getVtxoExpiries(
+	ctx context.Context, outpoints []wire.OutPoint,
+) (map[wire.OutPoint]int64, errors.Error) {
+	expiries := make(map[wire.OutPoint]int64, len(outpoints))
+	if len(outpoints) == 0 {
+		return expiries, nil
+	}
+
+	keys := make([]domain.Outpoint, 0, len(outpoints))
+	for _, outpoint := range outpoints {
+		keys = append(keys, domain.Outpoint{Txid: outpoint.Hash.String(), VOut: outpoint.Index})
+	}
+	vtxos, err := s.repoManager.Vtxos().GetVtxos(ctx, keys)
+	if err != nil {
+		return nil, errors.INTERNAL_ERROR.New("something went wrong").
+			WithInternalCause(fmt.Errorf("failed to get vtxos: %w", err))
+	}
+	expiries, err = vtxosExpiries(vtxos)
+	if err != nil {
+		return nil, errors.INTERNAL_ERROR.New("something went wrong").
+			WithInternalCause(fmt.Errorf("failed to parse vtxo outpoints: %w", err))
+	}
+
+	missing := make([]string, 0)
+	for _, outpoint := range outpoints {
+		if _, ok := expiries[outpoint]; !ok {
+			missing = append(missing, outpoint.String())
+		}
+	}
+	if len(missing) > 0 {
+		return nil, errors.VTXO_NOT_FOUND.New("vtxos not found: %v", missing).
+			WithMetadata(errors.VtxoNotFoundMetadata{VtxoOutpoints: missing})
+	}
+	return expiries, nil
+}
+
 func (s *service) SubmitForfeitTxs(ctx context.Context, forfeitTxs []string) errors.Error {
 	if len(forfeitTxs) <= 0 {
 		return nil
@@ -2817,7 +2942,7 @@ func (s *service) SubmitForfeitTxs(ctx context.Context, forfeitTxs []string) err
 			WithInternalCause(fmt.Errorf("failed to get operator signer keys: %w", keysErr))
 	}
 
-	verifyForfeit := func(b64 string) errors.Error {
+	for _, b64 := range forfeitTxs {
 		forfeitPtx, err := psbt.NewFromRawBytes(strings.NewReader(b64), true)
 		if err != nil {
 			return errors.INVALID_FORFEIT_TXS.New("malformed forfeit psbt")
@@ -2835,23 +2960,22 @@ func (s *service) SubmitForfeitTxs(ctx context.Context, forfeitTxs []string) err
 				forfeitPtx.UnsignedTx.TxID(),
 			)
 		}
+	}
 
-		// Checked here rather than only at finalization: a signature that
-		// cannot be verified is the sender's error, and answering it now keeps
-		// an unusable forfeit out of the store instead of failing the batch for
-		// everyone and convicting whoever the tx named.
-		valid, _, err := s.builder.VerifyVtxoTapscriptSigs(b64, false)
-		if err != nil {
-			return errors.INVALID_FORFEIT_TXS.New(
-				"failed to verify signatures of forfeit tx %s: %s",
-				forfeitPtx.UnsignedTx.TxID(), err,
-			).WithMetadata(errors.InvalidForfeitTxsMetadata{ForfeitTxs: forfeitTxs})
-		}
-		if !valid {
-			return errors.INVALID_FORFEIT_TXS.New(
-				"forfeit tx %s carries an invalid signature",
-				forfeitPtx.UnsignedTx.TxID(),
-			).WithMetadata(errors.InvalidForfeitTxsMetadata{ForfeitTxs: forfeitTxs})
+	round, err := s.cache.CurrentRound().Get(ctx)
+	if err != nil {
+		log.WithError(err).Error("failed to get current round from cache")
+		return errors.INTERNAL_ERROR.New("something went wrong")
+	}
+	leaves, appErr := s.tweakedLeaves(ctx, round)
+	if appErr != nil {
+		return appErr
+	}
+
+	verifyForfeit := func(b64 string) errors.Error {
+		if err := s.verifyForfeitTx(b64, leaves); err != nil {
+			return errors.INVALID_FORFEIT_TXS.New("%s", err).
+				WithMetadata(errors.InvalidForfeitTxsMetadata{ForfeitTxs: forfeitTxs})
 		}
 		return nil
 	}
@@ -2895,7 +3019,7 @@ func (s *service) SubmitForfeitTxs(ctx context.Context, forfeitTxs []string) err
 		return verificationErr
 	}
 
-	round, err := s.cache.CurrentRound().Get(ctx)
+	round, err = s.cache.CurrentRound().Get(ctx)
 	if err != nil {
 		return errors.INTERNAL_ERROR.New("something went wrong").
 			WithInternalCause(fmt.Errorf("failed to get current round from cache: %w", err))
@@ -2921,8 +3045,12 @@ func (s *service) SignCommitmentTx(ctx context.Context, signedCommitmentTx strin
 			WithInternalCause(fmt.Errorf("failed to get current round from cache: %w", err))
 	}
 
+	leaves, appErr := s.tweakedLeaves(ctx, round)
+	if appErr != nil {
+		return appErr
+	}
 	signedInputs, err := s.builder.VerifyBoardingTapscriptSigs(
-		signedCommitmentTx, round.CommitmentTx,
+		signedCommitmentTx, round.CommitmentTx, leaves.keys...,
 	)
 	if err != nil {
 		return errors.INVALID_BOARDING_INPUT_SIG.New(
@@ -2930,6 +3058,15 @@ func (s *service) SignCommitmentTx(ctx context.Context, signedCommitmentTx strin
 		).WithMetadata(errors.InvalidBoardingInputSigMetadata{
 			SignedCommitmentTx: signedCommitmentTx,
 		})
+	}
+	ptx, err := psbt.NewFromRawBytes(strings.NewReader(signedCommitmentTx), true)
+	if err != nil {
+		return errors.INVALID_BOARDING_INPUT_SIG.New("failed to parse commitment tx: %w", err).
+			WithMetadata(errors.InvalidBoardingInputSigMetadata{SignedCommitmentTx: signedCommitmentTx})
+	}
+	if err := tweakedBoardingInputs(leaves, ptx, signedInputs); err != nil {
+		return errors.INVALID_BOARDING_INPUT_SIG.New("%s", err).
+			WithMetadata(errors.InvalidBoardingInputSigMetadata{SignedCommitmentTx: signedCommitmentTx})
 	}
 
 	if len(signedInputs) <= 0 {
@@ -3238,7 +3375,7 @@ func (s *service) EstimateIntentFee(
 			WithMetadata(errors.InvalidIntentMessageMetadata{Message: message.BaseMessage})
 	}
 
-	if _, err := s.verifyIntentProof(proof, encodedMessage, settings); err != nil {
+	if _, err := s.verifyAndSignIntentProof(ctx, &proof, encodedMessage, settings); err != nil {
 		return 0, err
 	}
 
@@ -4161,10 +4298,16 @@ func (s *service) finalizeRound(roundId string, roundTiming roundTiming, setting
 			return
 		}
 
+		leaves, appErr := s.tweakedLeaves(ctx, round)
+		if appErr != nil {
+			changes = round.Fail(appErr)
+			return
+		}
+
 		// verify is forfeit tx signatures are valid, if not we ban the associated scripts
 		if convictions := s.verifyForfeitTxsSigs(
 			ctx,
-			roundId, forfeitTxList, banDuration,
+			roundId, forfeitTxList, banDuration, leaves,
 		); len(convictions) > 0 {
 			changes = round.Fail(errors.INTERNAL_ERROR.New("invalid forfeit txs signature"))
 			go func() {
@@ -4211,11 +4354,15 @@ func (s *service) finalizeRound(roundId string, roundTiming roundTiming, setting
 			return
 		}
 
-		boardingInputsIndexes := make([]int, 0)
 		convictions := make([]domain.Conviction, 0)
 		for i, in := range commitmentTx.Inputs {
 			if len(in.TaprootLeafScript) > 0 {
-				if len(in.TaprootScriptSpendSig) == 0 {
+				arkadeOnly, leafErr := leaves.check(
+					commitmentTx.UnsignedTx.TxIn[i].PreviousOutPoint,
+					in,
+				)
+				// convict a leaf other than the proof's, or an unsigned one the signer can't sign alone
+				if leafErr != nil || (len(in.TaprootScriptSpendSig) == 0 && !arkadeOnly) {
 					outputScript, err := outputScriptFromTaprootLeafScript(*in.TaprootLeafScript[0])
 					if err != nil {
 						log.WithError(err).Warnf("failed to compute output script for input %d", i)
@@ -4232,8 +4379,6 @@ func (s *service) finalizeRound(roundId string, roundTiming roundTiming, setting
 					)
 					continue
 				}
-
-				boardingInputsIndexes = append(boardingInputsIndexes, i)
 			}
 		}
 
@@ -4247,24 +4392,28 @@ func (s *service) finalizeRound(roundId string, roundTiming roundTiming, setting
 			return
 		}
 
-		if len(boardingInputsIndexes) > 0 {
-			log.Debugf("signing boarding inputs of commitment tx for round %s\n", roundId)
-
-			txToSign, err = s.signer.SignTransaction(
-				ctx, round.CommitmentTx, boardingInputsIndexes,
-			)
-			if err != nil {
-				changes = round.Fail(errors.INTERNAL_ERROR.New(
-					"failed to sign boarding inputs of commitment tx: %s", err,
-				))
-				return
-			}
+		log.Debugf("signing forfeit txs and boarding inputs for round %s", roundId)
+		signed, err := s.signer.SignBatchFinalization(ctx, ports.BatchFinalization{
+			CommitmentTx: round.CommitmentTx,
+			ForfeitTxs:   forfeitTxList,
+			Intents:      leaves.intents,
+		})
+		if err != nil {
+			changes = round.Fail(errors.INTERNAL_ERROR.New(
+				"failed to sign forfeit txs and boarding inputs: %s", err,
+			))
+			return
 		}
+		if len(signed.ForfeitTxs) != len(forfeitTxList) {
+			changes = round.Fail(errors.INTERNAL_ERROR.New(
+				"signer returned %d forfeit txs, expected %d",
+				len(signed.ForfeitTxs), len(forfeitTxList),
+			))
+			return
+		}
+		txToSign = signed.CommitmentTx
 
-		// Add the operator signature to each forfeit tx at collection time, so the
-		// stored forfeit tx is broadcast-ready without needing to be signed later
-		// at fraud-reaction time.
-		forfeitTxs, err = s.signForfeitTxs(ctx, forfeitTxList)
+		forfeitTxs, err = s.signForfeitConnectors(ctx, signed.ForfeitTxs)
 		if err != nil {
 			changes = round.Fail(errors.INTERNAL_ERROR.New(
 				"failed to sign forfeit txs: %s", err,
@@ -5227,6 +5376,7 @@ func (s *service) processBoardingInputs(
 			time.Now(),
 			exitDelay,
 			settings.AllowCSVBlockType(),
+			input.arkadeHashes...,
 		)
 		if err != nil {
 			return nil, errors.INVALID_PSBT_INPUT.Wrap(err).WithMetadata(
@@ -5308,7 +5458,7 @@ func validateBoardingInput(
 
 	if err := validateVtxoScriptForSigners(
 		vtxoScript, settings.SignerPubkey, settings.DeprecatedSignerPubkeys,
-		time.Now(), minAllowedCSV, settings.AllowCSVBlockType(),
+		time.Now(), minAllowedCSV, settings.AllowCSVBlockType(), input.arkadeHashes...,
 	); err != nil {
 		return fmt.Errorf("invalid vtxo script: %s", err)
 	}
@@ -5417,7 +5567,7 @@ func (s *service) verifyClosureNotLocked(ctx context.Context, closure script.Clo
 
 func (s *service) validateVtxoInput(
 	tapscripts txutils.TapTree, expectedTapKey *btcec.PublicKey, vtxoCreatedAt int64,
-	txid string, inputIndex int, settings ports.Settings,
+	txid string, inputIndex int, settings ports.Settings, arkadeHashes [][]byte,
 ) errors.Error {
 	vtxoScript, err := script.ParseVtxoScript(tapscripts)
 	if err != nil {
@@ -5446,7 +5596,7 @@ func (s *service) validateVtxoInput(
 
 	if err := validateVtxoScriptForSigners(
 		vtxoScript, settings.SignerPubkey, settings.DeprecatedSignerPubkeys,
-		time.Now(), minAllowedExitDelay, settings.AllowCSVBlockType(),
+		time.Now(), minAllowedExitDelay, settings.AllowCSVBlockType(), arkadeHashes...,
 	); err != nil {
 		return errors.INVALID_VTXO_SCRIPT.New("invalid vtxo script: %w", err).
 			WithMetadata(errors.InvalidVtxoScriptMetadata{Tapscripts: tapscripts})
@@ -5468,7 +5618,11 @@ func (s *service) validateVtxoInput(
 }
 
 func (s *service) verifyForfeitTxsSigs(
-	ctx context.Context, roundId string, txs []string, banDuration *time.Duration,
+	ctx context.Context,
+	roundId string,
+	txs []string,
+	banDuration *time.Duration,
+	leaves *tweakedLeaves,
 ) []domain.Conviction {
 	nbWorkers := runtime.NumCPU()
 	jobs := make(chan string, len(txs))
@@ -5484,11 +5638,7 @@ func (s *service) verifyForfeitTxsSigs(
 			defer wg.Done()
 
 			for tx := range jobs {
-				valid, ptx, err := s.builder.VerifyVtxoTapscriptSigs(tx, false)
-				if err == nil && !valid {
-					err = fmt.Errorf("invalid signature for forfeit tx %s", ptx.UnsignedTx.TxID())
-				}
-				if err != nil {
+				if err := s.verifyForfeitTx(tx, leaves); err != nil {
 					verificationErr := err
 					vtxoOutpoint, extractErr := extractVtxoOutpointFromSignedForfeitTx(tx)
 					if extractErr != nil {
@@ -5631,7 +5781,7 @@ func (s *service) verifyIntentProofAndFindMatches(
 			WithMetadata(errors.InvalidIntentMessageMetadata{Message: message.GetBaseMessage()})
 	}
 
-	if _, err := s.verifyIntentProof(proof, encodedMessage, settings); err != nil {
+	if _, err := s.verifyAndSignIntentProof(ctx, &proof, encodedMessage, settings); err != nil {
 		return nil, err
 	}
 
@@ -5772,11 +5922,8 @@ func (s *service) verifyIntentProofAndFindMatches(
 	return matches, nil
 }
 
-// verifyIntentProof checks the BIP-322 proof against the message before any
-// per-input DB or wallet lookup, so an unauthenticated caller can't fan out I/O
-// with an unsigned proof.
-func (s *service) verifyIntentProof(
-	proof intent.Proof, encodedMessage string, settings *ports.Settings,
+func (s *service) verifyAndSignIntentProof(
+	ctx context.Context, proof *intent.Proof, encodedMessage string, settings *ports.Settings,
 ) (encodedProof string, err errors.Error) {
 	if err := rejectCSVTapscript(proof.Packet); err != nil {
 		return "", err
@@ -5788,21 +5935,157 @@ func (s *service) verifyIntentProof(
 			WithMetadata(errors.PsbtMetadata{Tx: proof.UnsignedTx.TxID()})
 	}
 
-	if verifyErr := intent.Verify(
-		encodedProof, encodedMessage, allSignerPubkeys(settings),
-	); verifyErr != nil {
-		log.
-			WithField("proof", encodedProof).
-			WithField("message", encodedMessage).
-			Tracef("failed to verify intent proof: %s", verifyErr)
-		return "", errors.INVALID_INTENT_PROOF.New("invalid intent proof: %w", verifyErr).
+	signerPubkeys := allSignerPubkeys(settings)
+	arkadeKeysByVin, arkadeErr := arkadeKeysByInput(&proof.Packet, signerPubkeys, 1)
+	if arkadeErr != nil {
+		return "", errors.INVALID_INTENT_PROOF.New("%w", arkadeErr).
 			WithMetadata(errors.InvalidIntentProofMetadata{
 				Proof:   encodedProof,
 				Message: encodedMessage,
 			})
 	}
 
+	arkadeKeys := slices.Concat(slices.Collect(maps.Values(arkadeKeysByVin))...)
+	if err := verifyIntentProofSigs(
+		encodedProof, encodedMessage, append(signerPubkeys, arkadeKeys...),
+	); err != nil {
+		return "", err
+	}
+	if len(arkadeKeys) <= 0 {
+		return encodedProof, nil
+	}
+	// arkade-only leaves need no signature: bound the scripts before any lookup or emulation
+	if weight := computeWeight(proof.UnsignedTx); weight > settings.MaxTxWeight {
+		return "", errors.TX_TOO_LARGE.New("proof weight is too high: %d", weight).
+			WithMetadata(errors.TxTooLargeMetadata{
+				Weight:    int(weight),
+				MaxWeight: int(settings.MaxTxWeight),
+			})
+	}
+
+	encodedProof, err = s.signIntent(ctx, proof, encodedMessage)
+	if err != nil {
+		return "", err
+	}
+	if err := verifyIntentProofSigs(encodedProof, encodedMessage, signerPubkeys); err != nil {
+		return "", err
+	}
 	return encodedProof, nil
+}
+
+func (s *service) signIntent(
+	ctx context.Context, proof *intent.Proof, encodedMessage string,
+) (string, errors.Error) {
+	outpoints, err := emulator.Proof{Proof: *proof}.ExpiryOutpoints()
+	if err != nil {
+		return "", errors.INVALID_INTENT_PROOF.New("%w", err)
+	}
+	vtxoExpiries, appErr := s.getVtxoExpiries(ctx, outpoints)
+	if appErr != nil {
+		return "", appErr
+	}
+
+	prevouts := make(map[int]wire.OutPoint, len(proof.UnsignedTx.TxIn))
+	for i, in := range proof.UnsignedTx.TxIn[1:] {
+		prevouts[i+1] = in.PreviousOutPoint
+	}
+	if err := s.setPrevArkTxs(ctx, &proof.Packet, prevouts); err != nil {
+		return "", errors.INTERNAL_ERROR.New("something went wrong").
+			WithInternalCause(fmt.Errorf("failed to set prev ark txs on intent proof: %w", err))
+	}
+
+	encodedProof, err := proof.B64Encode()
+	if err != nil {
+		return "", errors.INVALID_INTENT_PSBT.New("failed to encode proof: %w", err).
+			WithMetadata(errors.PsbtMetadata{Tx: proof.UnsignedTx.TxID()})
+	}
+	signedProof, err := s.signer.SignIntent(ctx, encodedProof, encodedMessage, vtxoExpiries)
+	if err != nil {
+		if appErr, ok := err.(errors.Error); ok {
+			return "", appErr
+		}
+		return "", errors.INTERNAL_ERROR.New("something went wrong").
+			WithInternalCause(fmt.Errorf("failed to sign arkade intent: %w", err))
+	}
+
+	signedPtx, err := psbt.NewFromRawBytes(strings.NewReader(signedProof), true)
+	if err != nil {
+		return "", errors.INTERNAL_ERROR.New("something went wrong").
+			WithInternalCause(fmt.Errorf("failed to parse arkade signed intent proof: %w", err))
+	}
+	*proof = intent.Proof{Packet: *signedPtx}
+	return signedProof, nil
+}
+
+// setPrevArkTxs attaches to each input the tx funding its prevout, arkade scripts introspect it.
+func (s *service) setPrevArkTxs(
+	ctx context.Context, ptx *psbt.Packet, prevouts map[int]wire.OutPoint,
+) error {
+	txids := make([]string, 0, len(prevouts))
+	for inputIndex, prevout := range prevouts {
+		fields, err := txutils.GetArkPsbtFields(ptx, inputIndex, arkade.PrevArkTxField)
+		if err != nil {
+			return err
+		}
+		if len(fields) > 0 {
+			delete(prevouts, inputIndex)
+			continue
+		}
+		txids = append(txids, prevout.Hash.String())
+	}
+	if len(txids) == 0 {
+		return nil
+	}
+
+	txs, err := s.repoManager.Rounds().GetTxsWithTxids(ctx, txids)
+	if err != nil {
+		return err
+	}
+	txsByTxid := make(map[string]*wire.MsgTx, len(txs))
+	for _, tx := range txs {
+		virtualPtx, err := psbt.NewFromRawBytes(strings.NewReader(tx), true)
+		if err != nil {
+			return err
+		}
+		txsByTxid[virtualPtx.UnsignedTx.TxID()] = virtualPtx.UnsignedTx
+	}
+
+	for inputIndex, prevout := range prevouts {
+		txid := prevout.Hash.String()
+		tx, ok := txsByTxid[txid]
+		if !ok {
+			txHex, err := s.wallet.GetTransaction(ctx, txid)
+			if err != nil {
+				return fmt.Errorf("failed to get boarding tx %s: %w", txid, err)
+			}
+			tx = &wire.MsgTx{}
+			if err := tx.Deserialize(hex.NewDecoder(strings.NewReader(txHex))); err != nil {
+				return fmt.Errorf("failed to deserialize boarding tx %s: %w", txid, err)
+			}
+			txsByTxid[txid] = tx
+		}
+		if err := txutils.SetArkPsbtField(ptx, inputIndex, arkade.PrevArkTxField, *tx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func verifyIntentProofSigs(
+	encodedProof, encodedMessage string, skipPubkeys []*btcec.PublicKey,
+) errors.Error {
+	if verifyErr := intent.Verify(encodedProof, encodedMessage, skipPubkeys); verifyErr != nil {
+		log.
+			WithField("proof", encodedProof).
+			WithField("message", encodedMessage).
+			Tracef("failed to verify intent proof: %s", verifyErr)
+		return errors.INVALID_INTENT_PROOF.New("invalid intent proof: %w", verifyErr).
+			WithMetadata(errors.InvalidIntentProofMetadata{
+				Proof:   encodedProof,
+				Message: encodedMessage,
+			})
+	}
+	return nil
 }
 
 func rejectCSVTapscript(ptx psbt.Packet) errors.Error {

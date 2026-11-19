@@ -11,6 +11,8 @@ import (
 	"github.com/arkade-os/arkd/pkg/ark-lib/txutils"
 	clientlib "github.com/arkade-os/arkd/pkg/client-lib"
 	batchsession "github.com/arkade-os/arkd/pkg/client-lib/batch-session"
+	"github.com/arkade-os/emulator/pkg/arkade"
+	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/psbt/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
@@ -139,6 +141,113 @@ func TestCosignOnchainTx(t *testing.T) {
 			require.NoError(t, err)
 			return len(resp.Utxos) > 0 && resp.Utxos[0].Spend.ConfirmedAtHeight > 0
 		}, 10*time.Second, 100*time.Millisecond)
+	})
+
+	// An arkade boarding utxo: the forfeit leaf names the signer key tweaked by a script
+	// requiring output 0 to pay alice, with or without an additional owner signature.
+	t.Run("cosign arkade boarding utxo", func(t *testing.T) {
+		ctx := t.Context()
+		alice := setupClientWallet(t)
+		serverParams, err := alice.GetConfigData(ctx)
+		require.NoError(t, err)
+
+		_, _, aliceBoardingAddr, err := alice.Receive(ctx)
+		require.NoError(t, err)
+		aliceScript, err := aliceBoardingAddr.RawScript()
+		require.NoError(t, err)
+		aliceTapKey, _, err := aliceScript.TapTree()
+		require.NoError(t, err)
+		alicePkScript, err := script.P2TRScript(aliceTapKey)
+		require.NoError(t, err)
+
+		bob, bobPubkey, err := setupIdentity(t)
+		require.NoError(t, err)
+		bobScript, err := script.P2TRScript(txscript.ComputeTaprootKeyNoScript(bobPubkey))
+		require.NoError(t, err)
+		arkadeScript := payToScript(t, alicePkScript)
+		arkadeKey := arkade.ComputeArkadeScriptPublicKey(
+			serverParams.SignerPubKey, arkade.ArkadeScriptHash(arkadeScript),
+		)
+
+		cases := []struct {
+			name    string
+			keys    []*btcec.PublicKey
+			signers []clientlib.Identity
+		}{
+			{
+				name:    "interactive",
+				keys:    []*btcec.PublicKey{arkadeKey, bobPubkey},
+				signers: []clientlib.Identity{bob},
+			},
+			{
+				name: "non interactive",
+				keys: []*btcec.PublicKey{arkadeKey},
+			},
+			{
+				name: "non interactive plain and tweaked signer",
+				keys: []*btcec.PublicKey{arkadeKey, serverParams.SignerPubKey},
+			},
+		}
+
+		for _, tt := range cases {
+			t.Run(tt.name, func(t *testing.T) {
+				ctx := t.Context()
+				const amount = 21_000
+				boarding := fundArkadeBoarding(t, script.TapscriptsVtxoScript{
+					Closures: []script.Closure{
+						&script.MultisigClosure{PubKeys: tt.keys},
+						&script.CSVMultisigClosure{
+							PubKeys:  []*btcec.PublicKey{bobPubkey},
+							Locktime: serverParams.BoardingExitDelay,
+						},
+					},
+				}, arkadeScript, amount)
+
+				spend := func(t *testing.T, dest []byte) string {
+					t.Helper()
+					tx := wire.NewMsgTx(2)
+					tx.AddTxIn(wire.NewTxIn(boarding.outpoint(t), nil, nil))
+					tx.AddTxOut(wire.NewTxOut(amount-500, dest))
+					tx.AddTxOut(boarding.packetOutput(t, 0))
+					ptx, err := psbt.NewFromUnsignedTx(tx)
+					require.NoError(t, err)
+					ptx.Inputs[0].WitnessUtxo = boarding.prevout()
+					ptx.Inputs[0].TaprootLeafScript = []*psbt.TaprootTapLeafScript{boarding.leaf}
+					require.NoError(t, txutils.SetArkPsbtField(
+						ptx, 0, txutils.VtxoTaprootTreeField, boarding.Tapscripts,
+					))
+					b64, err := ptx.B64Encode()
+					require.NoError(t, err)
+					for _, signer := range tt.signers {
+						b64, err = signer.SignTransaction(ctx, b64, nil)
+						require.NoError(t, err)
+					}
+					return b64
+				}
+
+				// Paying bob instead of alice fails the script.
+				resp, err := cosignOnchainTx(ctx, spend(t, bobScript))
+				require.Nil(t, resp)
+				require.ErrorContains(t, err, "failed to execute arkade script")
+
+				resp, err = cosignOnchainTx(ctx, spend(t, alicePkScript))
+				require.NoError(t, err)
+				require.NotEmpty(t, resp.GetTxid())
+
+				require.Eventually(t, func() bool {
+					found, err := testExplorer.GetUtxos([]string{aliceBoardingAddr.Address})
+					if err != nil {
+						return false
+					}
+					for _, utxo := range found {
+						if utxo.Txid == resp.GetTxid() {
+							return true
+						}
+					}
+					return false
+				}, 10*time.Second, 100*time.Millisecond)
+			})
+		}
 	})
 
 	// An unrolled vtxo that is still unspent is cosigned like a boarding utxo. The spend is

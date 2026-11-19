@@ -9,16 +9,20 @@ import (
 	"strings"
 
 	"github.com/arkade-os/arkd/pkg/arkd-signer/core/application"
+	"github.com/arkade-os/arkd/pkg/arkd-signer/core/domain"
+	"github.com/arkade-os/emulator/pkg/arkade"
+	"github.com/arkade-os/emulator/pkg/emulator"
 	"github.com/btcsuite/btcd/btcec/v2"
 	log "github.com/sirupsen/logrus"
 	"github.com/spf13/viper"
 )
 
 var (
-	Port           = "PORT"
-	LogLevel       = "LOG_LEVEL"
-	SecretKey      = "SECRET_KEY"
-	DeprecatedKeys = "DEPRECATED_KEYS"
+	Port                  = "PORT"
+	LogLevel              = "LOG_LEVEL"
+	SecretKey             = "SECRET_KEY"
+	DeprecatedKeys        = "DEPRECATED_KEYS"
+	EmulatorComputeLimits = "EMULATOR_COMPUTE_LIMITS"
 
 	defaultPort     = 6061
 	defaultLogLevel = int(log.InfoLevel)
@@ -28,7 +32,13 @@ type Config struct {
 	Port     uint32
 	LogLevel int
 
-	SignerSvc *application.Signer `json:"-"`
+	SignerSvc     application.Service `json:"-"`
+	ComputeLimits arkade.ComputeLimits
+}
+
+type deprecatedKey struct {
+	Key        *btcec.PrivateKey
+	CutoffDate int64
 }
 
 func LoadConfig() (*Config, error) {
@@ -38,42 +48,62 @@ func LoadConfig() (*Config, error) {
 	viper.SetDefault(Port, defaultPort)
 	viper.SetDefault(LogLevel, defaultLogLevel)
 
-	signerSvc, err := newSigner(viper.GetString(SecretKey), viper.GetString(DeprecatedKeys))
+	computeLimits, err := parseComputeLimits(viper.GetString(EmulatorComputeLimits))
+	if err != nil {
+		return nil, err
+	}
+
+	prvkey, deprecated, err := loadKeys(
+		viper.GetString(SecretKey), viper.GetString(DeprecatedKeys),
+	)
 	if err != nil {
 		return nil, fmt.Errorf("error while initializing services: %s", err)
 	}
 
+	keys := signerKeys(prvkey, deprecated)
 	return &Config{
-		Port:      viper.GetUint32(Port),
-		LogLevel:  viper.GetInt(LogLevel),
-		SignerSvc: signerSvc,
+		Port:          viper.GetUint32(Port),
+		LogLevel:      viper.GetInt(LogLevel),
+		SignerSvc:     application.New(keys, emulator.New(computeLimits)),
+		ComputeLimits: computeLimits,
 	}, nil
 }
 
-func newSigner(secretKey, deprecatedKeys string) (*application.Signer, error) {
+func signerKeys(prvkey *btcec.PrivateKey, deprecated []deprecatedKey) []*domain.SignerKey {
+	keys := make([]*domain.SignerKey, 0, len(deprecated)+1)
+	keys = append(keys, domain.NewSignerKey(prvkey, 0, true))
+	for _, d := range deprecated {
+		keys = append(keys, domain.NewSignerKey(d.Key, d.CutoffDate, false))
+	}
+	return keys
+}
+
+func loadKeys(
+	secretKey, deprecatedKeys string,
+) (*btcec.PrivateKey, []deprecatedKey, error) {
 	if secretKey == "" {
-		return nil, fmt.Errorf("missing signer secret key (ARKD_SIGNER_SECRET_KEY)")
+		return nil, nil, fmt.Errorf("missing signer secret key (ARKD_SIGNER_SECRET_KEY)")
 	}
 	prvkey, err := parsePrivKey(secretKey)
 	if err != nil {
-		return nil, fmt.Errorf("invalid signer secret key, %w", err)
+		return nil, nil, fmt.Errorf("invalid signer secret key, %w", err)
 	}
 
 	deprecated, err := parseDeprecatedKeys(deprecatedKeys)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	currentPubkey := prvkey.PubKey().SerializeCompressed()
 	for _, k := range deprecated {
 		if bytes.Equal(k.Key.PubKey().SerializeCompressed(), currentPubkey) {
-			return nil, fmt.Errorf(
+			return nil, nil, fmt.Errorf(
 				"deprecated signer key %x matches the current signer key", currentPubkey,
 			)
 		}
 	}
 
-	return application.New(prvkey, deprecated), nil
+	return prvkey, deprecated, nil
 }
 
 func (c *Config) String() string {
@@ -84,9 +114,43 @@ func (c *Config) String() string {
 	return string(out)
 }
 
+// parseComputeLimits parses "OPCODE=limit,...", empty meaning the defaults.
+// A malformed entry fails startup: the var tightens a DoS guard, a skipped
+// typo would silently keep the larger default.
+func parseComputeLimits(raw string) (arkade.ComputeLimits, error) {
+	limits := arkade.DefaultComputeLimits()
+	if raw == "" {
+		return limits, nil
+	}
+	for _, entry := range strings.Split(raw, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		name, valueStr, ok := strings.Cut(entry, "=")
+		if !ok {
+			return nil, fmt.Errorf("invalid compute limit %q: expected OPCODE=limit", entry)
+		}
+		name = strings.TrimSpace(name)
+		valueStr = strings.TrimSpace(valueStr)
+		val, err := strconv.Atoi(valueStr)
+		if err != nil || val < 0 {
+			return nil, fmt.Errorf(
+				"invalid compute limit %q: value must be a non-negative integer", entry,
+			)
+		}
+		opcode, found := arkade.OpcodeByName[name]
+		if !found {
+			return nil, fmt.Errorf("invalid compute limit %q: unknown opcode %q", entry, name)
+		}
+		limits[opcode] = val
+	}
+	return limits, nil
+}
+
 // parseDeprecatedKeys parses "<hexkey>[:<unix cutoff>],...".
-func parseDeprecatedKeys(raw string) ([]application.DeprecatedSignerKey, error) {
-	keys := make([]application.DeprecatedSignerKey, 0)
+func parseDeprecatedKeys(raw string) ([]deprecatedKey, error) {
+	keys := make([]deprecatedKey, 0)
 	for i, entry := range strings.Split(raw, ",") {
 		entry = strings.TrimSpace(entry)
 		if entry == "" {
@@ -114,13 +178,12 @@ func parseDeprecatedKeys(raw string) ([]application.DeprecatedSignerKey, error) 
 			cutoffDate = cutoff
 		}
 
-		keys = append(keys, application.DeprecatedSignerKey{Key: key, CutoffDate: cutoffDate})
+		keys = append(keys, deprecatedKey{Key: key, CutoffDate: cutoffDate})
 	}
 	return keys, nil
 }
 
-// btcec.PrivKeyFromBytes silently reduces mod N, so zero and out-of-range keys
-// must be rejected here.
+// btcec.PrivKeyFromBytes silently reduces mod N
 func parsePrivKey(hexKey string) (*btcec.PrivateKey, error) {
 	buf, err := hex.DecodeString(hexKey)
 	if err != nil {

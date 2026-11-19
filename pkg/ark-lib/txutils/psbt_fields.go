@@ -17,6 +17,12 @@ const ArkPsbtFieldKeyType = 222
 // field key. It is the only ark field key carrying data after the field name.
 const cosignerIndexLen = 4
 
+// An arkade tweak field packs up to maxArkadeTweaks 32-byte hashes.
+const (
+	arkadeTweakLen  = 32
+	maxArkadeTweaks = 16
+)
+
 var (
 	// ArkPsbtFieldTaprootTree reveals the taproot tree associated with an input
 	ArkFieldTaprootTree = []byte("taptree")
@@ -26,6 +32,9 @@ var (
 	ArkFieldCosigner = []byte("cosigner")
 	// ArkFieldConditionWitness allows to set extra witness elements used to sign custom script inputs
 	ArkFieldConditionWitness = []byte("condition")
+	// ArkFieldArkadeTweak reveals the script hashes tweaking the signer key in
+	// leaves the input does not spend, so the vtxo script validates without running them
+	ArkFieldArkadeTweak = []byte("arkadetweak")
 )
 
 // Singletons instances for each field type
@@ -33,6 +42,7 @@ var VtxoTaprootTreeField ArkPsbtFieldCoder[TapTree] = arkPsbtFieldCoderTaprootTr
 var VtxoTreeExpiryField ArkPsbtFieldCoder[arklib.RelativeLocktime] = arkPsbtFieldCoderTreeExpiry{}
 var CosignerPublicKeyField ArkPsbtFieldCoder[IndexedCosignerPublicKey] = arkPsbtFieldCoderCosignerPublicKey{}
 var ConditionWitnessField ArkPsbtFieldCoder[wire.TxWitness] = arkPsbtFieldCoderConditionWitness{}
+var ArkadeTweakField ArkPsbtFieldCoder[[][]byte] = arkPsbtFieldCoderArkadeTweak{}
 
 type ArkPsbtFieldCoder[T any] interface {
 	Encode(T) (*psbt.Unknown, error)
@@ -230,6 +240,50 @@ func (c arkPsbtFieldCoderConditionWitness) Decode(unknown *psbt.Unknown) (*wire.
 	}
 
 	return &witness, nil
+}
+
+// ArkPsbtFieldCoder implementation for arkade tweaks, packed in one value so
+// a psbt map never carries the same key twice
+type arkPsbtFieldCoderArkadeTweak struct{}
+
+func (c arkPsbtFieldCoderArkadeTweak) Encode(hashes [][]byte) (*psbt.Unknown, error) {
+	if len(hashes) == 0 || len(hashes) > maxArkadeTweaks {
+		return nil, fmt.Errorf(
+			"invalid arkade tweaks count: got %d expected 1 to %d",
+			len(hashes), maxArkadeTweaks,
+		)
+	}
+	for i, hash := range hashes {
+		if len(hash) != arkadeTweakLen {
+			return nil, fmt.Errorf(
+				"invalid arkade tweak %d length: got %d expected %d",
+				i, len(hash), arkadeTweakLen,
+			)
+		}
+	}
+
+	return &psbt.Unknown{
+		Key:   makeArkPsbtKey(ArkFieldArkadeTweak),
+		Value: bytes.Join(hashes, nil),
+	}, nil
+}
+
+func (c arkPsbtFieldCoderArkadeTweak) Decode(unknown *psbt.Unknown) (*[][]byte, error) {
+	if !matchesArkPsbtKey(unknown, ArkFieldArkadeTweak, 0) {
+		return nil, nil
+	}
+
+	value := unknown.Value
+	if len(value) == 0 || len(value)%arkadeTweakLen != 0 ||
+		len(value) > maxArkadeTweaks*arkadeTweakLen {
+		return nil, fmt.Errorf("invalid arkade tweak field length %d", len(value))
+	}
+
+	hashes := make([][]byte, 0, len(value)/arkadeTweakLen)
+	for i := 0; i < len(value); i += arkadeTweakLen {
+		hashes = append(hashes, bytes.Clone(value[i:i+arkadeTweakLen]))
+	}
+	return &hashes, nil
 }
 
 func makeArkPsbtKey(keyData []byte) []byte {

@@ -1,7 +1,6 @@
 package script
 
 import (
-	"bytes"
 	"encoding/hex"
 	"fmt"
 
@@ -94,10 +93,18 @@ func (v *TapscriptsVtxoScript) Decode(scripts []string) error {
 	return nil
 }
 
+// Validate checks every forfeit closure names the signer exactly once, with its
+// plain key or with one of tweakedSigners (the signer key tweaked by an arkade
+// script the caller knows), and every exit delay is at least minLocktime.
 func (v *TapscriptsVtxoScript) Validate(
 	signer *btcec.PublicKey, minLocktime arklib.RelativeLocktime, blockTypeAllowed bool,
+	tweakedSigners ...*btcec.PublicKey,
 ) error {
-	xOnlySigner := schnorr.SerializePubKey(signer)
+	plainKey := string(schnorr.SerializePubKey(signer))
+	tweakedKeys := make(map[string]struct{}, len(tweakedSigners))
+	for _, key := range tweakedSigners {
+		tweakedKeys[string(schnorr.SerializePubKey(key))] = struct{}{}
+	}
 	for _, forfeit := range v.ForfeitClosures() {
 		keys := make([]*btcec.PublicKey, 0)
 		switch c := forfeit.(type) {
@@ -119,16 +126,21 @@ func (v *TapscriptsVtxoScript) Validate(
 			)
 		}
 
-		// must contain signer pubkey
-		found := false
+		// must name the signer at most once plain and once tweaked, at least one of them
+		plain, tweaked := 0, 0
 		for _, pubkey := range keys {
-			if bytes.Equal(schnorr.SerializePubKey(pubkey), xOnlySigner) {
-				found = true
-				break
+			key := string(schnorr.SerializePubKey(pubkey))
+			if key == plainKey {
+				plain++
+			} else if _, ok := tweakedKeys[key]; ok {
+				tweaked++
 			}
 		}
-		if !found {
+		if plain == 0 && tweaked == 0 {
 			return fmt.Errorf("invalid forfeit closure, signer pubkey not found")
+		}
+		if plain > 1 || tweaked > 1 {
+			return fmt.Errorf("invalid forfeit closure, signer pubkey found twice")
 		}
 	}
 

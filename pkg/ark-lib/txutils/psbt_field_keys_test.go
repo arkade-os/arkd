@@ -119,6 +119,7 @@ func TestArkPsbtFieldKeyMatching(t *testing.T) {
 			txutils.ArkFieldTreeExpiry,
 			txutils.ArkFieldCosigner,
 			txutils.ArkFieldConditionWitness,
+			txutils.ArkFieldArkadeTweak,
 		} {
 			require.NotEqual(t, byte(txutils.ArkPsbtFieldKeyType), name[0])
 		}

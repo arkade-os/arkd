@@ -2,26 +2,19 @@ syntax = "proto3";
 
 package signer.v1;
 
-import "meshapi/gateway/annotations.proto";
-
 // SignerService defines the apis to interact with the Ark signer.
 service SignerService {
-  rpc GetStatus(GetStatusRequest) returns (GetStatusResponse) {
-    option (meshapi.gateway.http) = {
-      get: "/v1/status"
-    };
-  }
-  rpc GetPubkey(GetPubkeyRequest) returns (GetPubkeyResponse) {
-    option (meshapi.gateway.http) = {
-      get: "/v1/pubkey"
-    };
-  }
-  rpc SignTransaction(SignTransactionRequest) returns (SignTransactionResponse) {
-    option (meshapi.gateway.http) = {
-      post: "/v1/sign-transaction"
-      body: "*"
-    };
-  }
+  rpc GetStatus(GetStatusRequest) returns (GetStatusResponse) {}
+  rpc GetPubkey(GetPubkeyRequest) returns (GetPubkeyResponse) {}
+  // SignOffchainTx runs the arkade scripts it owns, then signs the ark and checkpoint txs.
+  rpc SignOffchainTx(SignOffchainTxRequest) returns (SignOffchainTxResponse) {}
+  // SignIntent runs the arkade scripts it owns, then signs the proof tx.
+  rpc SignIntent(SignIntentRequest) returns (SignIntentResponse) {}
+  // SignBatchFinalization runs the arkade scripts of the intents, then signs the forfeit
+  // txs and the boarding inputs of the commitment tx.
+  rpc SignBatchFinalization(SignBatchFinalizationRequest) returns (SignBatchFinalizationResponse) {}
+  // SignOnchainTx runs the arkade scripts it owns, then signs the tx.
+  rpc SignOnchainTx(SignOnchainTxRequest) returns (SignOnchainTxResponse) {}
 }
 
 message GetStatusRequest {}
@@ -41,10 +34,51 @@ message DeprecatedSigner {
   int64 cutoff_date = 2;
 }
 
-message SignTransactionRequest {
-  string partial_tx = 1;
-  repeated int32 input_indexes = 2;
+// Vtxo identifies a spent vtxo and its expiry, read by OP_PUSHEXPIRY.
+message Vtxo {
+  string txid = 1;
+  uint32 vout = 2;
+  int64 expires_at = 3;
 }
-message SignTransactionResponse {
+
+message SignOffchainTxRequest {
+  string ark_tx = 1;
+  repeated string checkpoint_txs = 2;
+  repeated Vtxo vtxos = 3;
+}
+message SignOffchainTxResponse {
+  string signed_ark_tx = 1;
+  repeated string signed_checkpoint_txs = 2;
+}
+
+message SignIntentRequest {
+  Intent intent = 1;
+  repeated Vtxo vtxos = 3;
+}
+message SignIntentResponse {
+  string signed_proof = 1;
+}
+
+message Intent {
+  string proof = 1;
+  string message = 2;
+}
+
+// intents are those of the batch carrying an emulator packet, they approve
+// the forfeit and commitment inputs the signer signs tweaked.
+message SignBatchFinalizationRequest {
+  string commitment_tx = 1;
+  repeated string forfeit_txs = 2;
+  repeated Intent intents = 4;
+}
+message SignBatchFinalizationResponse {
+  string signed_commitment_tx = 1;
+  repeated string signed_forfeit_txs = 2;
+}
+
+message SignOnchainTxRequest {
+  string tx = 1;
+}
+message SignOnchainTxResponse {
   string signed_tx = 1;
 }

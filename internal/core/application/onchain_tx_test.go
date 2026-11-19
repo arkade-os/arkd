@@ -16,10 +16,13 @@ import (
 	"github.com/arkade-os/arkd/internal/core/domain"
 	"github.com/arkade-os/arkd/internal/core/ports"
 	arklib "github.com/arkade-os/arkd/pkg/ark-lib"
+	"github.com/arkade-os/arkd/pkg/ark-lib/extension"
 	"github.com/arkade-os/arkd/pkg/ark-lib/intent"
 	"github.com/arkade-os/arkd/pkg/ark-lib/script"
+	"github.com/arkade-os/arkd/pkg/ark-lib/txsigner"
 	"github.com/arkade-os/arkd/pkg/ark-lib/txutils"
 	"github.com/arkade-os/arkd/pkg/errors"
+	"github.com/arkade-os/emulator/pkg/arkade"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
 	"github.com/btcsuite/btcd/btcutil/v2"
@@ -44,7 +47,6 @@ func TestCosignOnchainTx(t *testing.T) {
 
 			// Only the cosignable input is handed to the signer.
 			require.Equal(t, 1, f.signer.calls)
-			require.Equal(t, []int{0}, f.signer.lastIndexes)
 			f.wallet.AssertNumberOfCalls(t, "BroadcastTransaction", 1)
 
 			// The utxo is recorded as spent by the broadcast tx, unconfirmed.
@@ -93,6 +95,50 @@ func TestCosignOnchainTx(t *testing.T) {
 			require.Equal(t, uint64(f.spendConfirmedAt.Height), confirmed.ConfirmedAtHeight)
 			onchainTx := domain.NewOnchainTxFromEvents(events)
 			require.True(t, onchainTx.IsConfirmed())
+		})
+
+		t.Run("arkade forfeit leaf", func(t *testing.T) {
+			for _, tt := range []struct {
+				name string
+				opts []cosignFixtureOption
+			}{
+				{name: "interactive"},
+				{name: "non interactive", opts: []cosignFixtureOption{withCosigners(0)}},
+				{
+					name: "non interactive plain and tweaked signer",
+					opts: []cosignFixtureOption{withCosigners(0), withPlainSignerKey()},
+				},
+			} {
+				t.Run(tt.name, func(t *testing.T) {
+					opts := append(tt.opts, withArkadeScript([]byte{txscript.OP_TRUE}))
+					f := newCosignFixture(t, opts...)
+					tx := f.cosignTx(t)
+
+					txid, vErr := f.svc.CosignOnchainTx(t.Context(), tx.b64)
+					require.NoError(t, vErr)
+					require.Equal(t, tx.txid, txid)
+					require.Equal(t, 1, f.signer.calls)
+					f.wallet.AssertNumberOfCalls(t, "BroadcastTransaction", 1)
+					utxos, err := f.utxos.GetUtxos(t.Context(), []domain.Outpoint{f.utxo})
+					require.NoError(t, err)
+					require.Len(t, utxos, 1)
+					require.Equal(t, txid, utxos[0].Spend.Txid)
+				})
+			}
+
+			// the spent leaf is the classic one: the non interactive leaf next to it
+			// validates through its revealed hash, no packet and nothing to run
+			t.Run("classic leaf next to non interactive one", func(t *testing.T) {
+				f := newCosignFixture(t, withNonInteractiveLeaf([]byte{txscript.OP_TRUE}))
+				tx := f.cosignTx(
+					t, withArkadeHashes(arkade.ArkadeScriptHash(f.nonInteractiveScript)),
+				)
+
+				txid, vErr := f.svc.CosignOnchainTx(t.Context(), tx.b64)
+				require.NoError(t, vErr)
+				require.Equal(t, tx.txid, txid)
+				require.Equal(t, 1, f.signer.calls)
+			})
 		})
 
 		// An unconfirmed funding tx is accepted, its exit closures can't be mature yet.
@@ -144,7 +190,6 @@ func TestCosignOnchainTx(t *testing.T) {
 			txid, err := f.svc.CosignOnchainTx(t.Context(), tx.b64)
 			require.NoError(t, err)
 			require.Equal(t, tx.txid, txid)
-			require.Equal(t, []int{0}, f.signer.lastIndexes)
 		})
 
 		t.Run("64 inputs", func(t *testing.T) {
@@ -154,7 +199,6 @@ func TestCosignOnchainTx(t *testing.T) {
 			txid, err := f.svc.CosignOnchainTx(t.Context(), tx.b64)
 			require.NoError(t, err)
 			require.Equal(t, tx.txid, txid)
-			require.Equal(t, []int{0}, f.signer.lastIndexes)
 			f.wallet.AssertNumberOfCalls(t, "GetTransaction", 64)
 		})
 
@@ -609,6 +653,93 @@ func TestCosignOnchainTx(t *testing.T) {
 		})
 
 		t.Run("signatures", func(t *testing.T) {
+			t.Run("unsigned covenant inputs", func(t *testing.T) {
+				for _, tt := range []struct {
+					name        string
+					owners      int
+					opts        []cosignTxOption
+					errContains string
+				}{
+					{
+						name: "missing packet",
+						opts: []cosignTxOption{func(_ *testing.T, _ *cosignFixture, p *psbt.Packet) {
+							p.UnsignedTx.TxOut = p.UnsignedTx.TxOut[:1]
+							p.Outputs = p.Outputs[:1]
+						}},
+						errContains: "missing signatures",
+					},
+					{
+						name:        "packet names another input",
+						opts:        []cosignTxOption{withForeignInput(t), withPacketEntry(1)},
+						errContains: "missing signatures",
+					},
+					{
+						name: "packet reveals another script",
+						opts: []cosignTxOption{func(t *testing.T, _ *cosignFixture, p *psbt.Packet) {
+							p.UnsignedTx.TxOut[1] = packetTxOut(t, 0, []byte{txscript.OP_FALSE})
+						}},
+						errContains: "missing signatures",
+					},
+					{
+						name:        "missing owner signature",
+						owners:      1,
+						opts:        []cosignTxOption{withoutSignatures()},
+						errContains: "missing signatures",
+					},
+					{
+						name:        "wrong control block",
+						opts:        []cosignTxOption{withWrongControlBlock()},
+						errContains: "invalid signatures",
+					},
+					{
+						name: "invalid sighash",
+						opts: []cosignTxOption{func(_ *testing.T, _ *cosignFixture, p *psbt.Packet) {
+							p.Inputs[0].SighashType = txscript.SigHashSingle
+						}},
+						errContains: "invalid sighash type",
+					},
+				} {
+					t.Run(tt.name, func(t *testing.T) {
+						f := newCosignFixture(
+							t, withCosigners(tt.owners), withArkadeScript([]byte{txscript.OP_TRUE}),
+						)
+						tx := f.cosignTx(t, tt.opts...)
+
+						_, err := f.svc.CosignOnchainTx(t.Context(), tx.b64)
+						require.Error(t, err)
+						require.Equal(t, errors.INVALID_ARK_PSBT.Code, err.Code())
+						require.ErrorContains(t, err, tt.errContains)
+						f.wallet.AssertNumberOfCalls(t, "GetTransaction", 0)
+						requireNothingDone(t, f)
+					})
+				}
+			})
+
+			t.Run("unsigned plain signer leaf", func(t *testing.T) {
+				f := newCosignFixture(t, withCosigners(0))
+				tx := f.cosignTx(t)
+
+				_, err := f.svc.CosignOnchainTx(t.Context(), tx.b64)
+				require.Error(t, err)
+				require.Equal(t, errors.INVALID_ARK_PSBT.Code, err.Code())
+				require.ErrorContains(t, err, "missing signatures")
+				requireNothingDone(t, f)
+			})
+
+			t.Run("signature committing to the tweaked signer key", func(t *testing.T) {
+				f := newCosignFixture(t, withArkadeScript([]byte{txscript.OP_TRUE}))
+				tx := f.cosignTx(t, withSignatureBy(func(f *cosignFixture) *btcec.PublicKey {
+					return arkade.ComputeArkadeScriptPublicKey(
+						f.signerKey.PubKey(), arkade.ArkadeScriptHash(f.arkadeScript),
+					)
+				}))
+
+				_, err := f.svc.CosignOnchainTx(t.Context(), tx.b64)
+				require.Error(t, err)
+				require.Contains(t, err.Error(), "commits to signer pubkey")
+				requireNothingDone(t, f)
+			})
+
 			tests := []struct {
 				name string
 				// cosigners other than the signer locking the utxo, 1 if unset.
@@ -715,6 +846,85 @@ func TestCosignOnchainTx(t *testing.T) {
 				_, err := f.svc.CosignOnchainTx(t.Context(), tx.b64)
 				require.Error(t, err)
 				require.Contains(t, err.Error(), "no inputs to cosign")
+				requireNothingDone(t, f)
+			})
+
+			t.Run("foreign input naming the signer key", func(t *testing.T) {
+				f := newCosignFixture(t)
+				tx := f.cosignTx(t, withForeignSignerLeafInput(t))
+
+				_, err := f.svc.CosignOnchainTx(t.Context(), tx.b64)
+				require.Error(t, err)
+				require.Contains(t, err.Error(), "names the signer key")
+				requireNothingDone(t, f)
+			})
+
+			t.Run("packet entry on a foreign input", func(t *testing.T) {
+				f := newCosignFixture(t, withArkadeScript([]byte{txscript.OP_TRUE}))
+				// the entry names input 1: the tweaked key is unknown for input 0
+				tx := f.cosignTx(t, withForeignInput(t), withPacketEntry(1))
+
+				_, err := f.svc.CosignOnchainTx(t.Context(), tx.b64)
+				require.Error(t, err)
+				require.Contains(t, err.Error(), "names the signer key but is not cosignable")
+				requireNothingDone(t, f)
+			})
+
+			// the signer signs with every key of ours the leaf names
+			t.Run("spending leaf naming two of our signer keys", func(t *testing.T) {
+				f := newCosignFixture(t, withCosigners(2))
+				settings := f.settings(t.Context())
+				settings.DeprecatedSignerPubkeys = []ports.DeprecatedSignerPubkey{{
+					PubKey: f.owners[1].PubKey(),
+				}}
+				f.setSettings(t, settings)
+				tx := f.cosignTx(t, withSignaturesDropped(1))
+
+				txid, vErr := f.svc.CosignOnchainTx(t.Context(), tx.b64)
+				require.NoError(t, vErr)
+				require.Equal(t, tx.txid, txid)
+				require.Equal(t, 1, f.signer.calls)
+			})
+
+			t.Run("spending leaf naming the signer plain and tweaked", func(t *testing.T) {
+				f := newCosignFixture(t, withArkadeScript([]byte{txscript.OP_TRUE}), withPlainSignerKey())
+				tx := f.cosignTx(t)
+
+				txid, vErr := f.svc.CosignOnchainTx(t.Context(), tx.b64)
+				require.NoError(t, vErr)
+				require.Equal(t, tx.txid, txid)
+				require.Equal(t, 1, f.signer.calls)
+			})
+
+			t.Run("malformed emulator packet", func(t *testing.T) {
+				f := newCosignFixture(t, withArkadeScript([]byte{txscript.OP_TRUE}))
+				tx := f.cosignTx(t, withMalformedPacket())
+
+				_, err := f.svc.CosignOnchainTx(t.Context(), tx.b64)
+				require.Error(t, err)
+				require.Contains(t, err.Error(), "invalid emulator packet")
+				requireNothingDone(t, f)
+			})
+
+			t.Run("non interactive leaf neither revealed nor in the packet", func(t *testing.T) {
+				f := newCosignFixture(t, withNonInteractiveLeaf([]byte{txscript.OP_TRUE}))
+				tx := f.cosignTx(t)
+
+				_, err := f.svc.CosignOnchainTx(t.Context(), tx.b64)
+				require.ErrorContains(t, err, "invalid vtxo script for input 0")
+				requireNothingDone(t, f)
+			})
+
+			t.Run("malformed arkade tweak field", func(t *testing.T) {
+				f := newCosignFixture(t, withNonInteractiveLeaf([]byte{txscript.OP_TRUE}))
+				tx := f.cosignTx(t, func(_ *testing.T, _ *cosignFixture, ptx *psbt.Packet) {
+					ptx.Inputs[0].Unknowns = append(ptx.Inputs[0].Unknowns, &psbt.Unknown{
+						Key: txutils.ArkFieldArkadeTweak, Value: []byte{0x01},
+					})
+				})
+
+				_, err := f.svc.CosignOnchainTx(t.Context(), tx.b64)
+				require.ErrorContains(t, err, "invalid arkade tweaks on input 0")
 				requireNothingDone(t, f)
 			})
 
@@ -933,6 +1143,19 @@ func TestCosignOnchainTx(t *testing.T) {
 				f.signer.err = nil
 				_, err = f.svc.CosignOnchainTx(t.Context(), tx.b64)
 				require.NoError(t, err)
+			})
+
+			t.Run("signer rejects the tx", func(t *testing.T) {
+				f := newCosignFixture(t)
+				f.signer.err = errors.INVALID_ARK_PSBT.New("OP_EQUALVERIFY failed")
+				tx := f.cosignTx(t)
+
+				_, err := f.svc.CosignOnchainTx(t.Context(), tx.b64)
+				require.Error(t, err)
+				require.Equal(t, errors.INVALID_ARK_PSBT.Code, err.(errors.Error).Code())
+				require.Contains(t, err.Error(), "OP_EQUALVERIFY failed")
+				f.wallet.AssertNotCalled(t, "BroadcastTransaction", mock.Anything, mock.Anything)
+				f.requireReleasedAndUnrecorded(t)
 			})
 
 			t.Run("broadcast fails", func(t *testing.T) {
@@ -1155,9 +1378,15 @@ type cosignFixture struct {
 	offchainTxs *cosignTestOffchainTxRepo
 
 	// owners are the cosigners of the forfeit leaf other than the signer, one by default.
-	owners     []*btcec.PrivateKey
-	signerKey  *btcec.PrivateKey
-	exitDelay  arklib.RelativeLocktime
+	owners       []*btcec.PrivateKey
+	signerKey    *btcec.PrivateKey
+	exitDelay    arklib.RelativeLocktime
+	arkadeScript []byte
+	// plainSignerKey names the signer untweaked next to its arkade tweaked key.
+	plainSignerKey bool
+	// nonInteractiveScript tweaks the signer in a second forfeit leaf naming nobody else.
+	nonInteractiveScript []byte
+	// noExitLeaf locks the utxo with the forfeit leaf only.
 	noExitLeaf bool
 
 	vtxoScript  script.VtxoScript
@@ -1186,6 +1415,22 @@ func withCosigners(n int) cosignFixtureOption {
 	}
 }
 
+// withArkadeScript names the signer tweaked by the script in the forfeit leaf.
+func withArkadeScript(arkadeScript []byte) cosignFixtureOption {
+	return func(f *cosignFixture) { f.arkadeScript = arkadeScript }
+}
+
+// withPlainSignerKey names the signer untweaked in the forfeit leaf next to its tweaked key.
+func withPlainSignerKey() cosignFixtureOption {
+	return func(f *cosignFixture) { f.plainSignerKey = true }
+}
+
+// withNonInteractiveLeaf adds a forfeit leaf naming only the signer tweaked by arkadeScript,
+// next to the one spent.
+func withNonInteractiveLeaf(arkadeScript []byte) cosignFixtureOption {
+	return func(f *cosignFixture) { f.nonInteractiveScript = arkadeScript }
+}
+
 // withoutExitLeaf locks the utxo with the forfeit leaf only.
 func withoutExitLeaf() cosignFixtureOption {
 	return func(f *cosignFixture) { f.noExitLeaf = true }
@@ -1210,7 +1455,16 @@ func newCosignFixture(t *testing.T, opts ...cosignFixtureOption) *cosignFixture 
 	for _, owner := range f.owners {
 		forfeitKeys = append(forfeitKeys, owner.PubKey())
 	}
-	forfeitKeys = append(forfeitKeys, signerKey.PubKey())
+	signerForfeitKey := signerKey.PubKey()
+	if f.arkadeScript != nil {
+		if f.plainSignerKey {
+			forfeitKeys = append(forfeitKeys, signerForfeitKey)
+		}
+		signerForfeitKey = arkade.ComputeArkadeScriptPublicKey(
+			signerForfeitKey, arkade.ArkadeScriptHash(f.arkadeScript),
+		)
+	}
+	forfeitKeys = append(forfeitKeys, signerForfeitKey)
 	vtxoScript := &script.TapscriptsVtxoScript{Closures: []script.Closure{
 		&script.CSVMultisigClosure{
 			MultisigClosure: script.MultisigClosure{PubKeys: forfeitKeys[:1]},
@@ -1218,30 +1472,27 @@ func newCosignFixture(t *testing.T, opts ...cosignFixtureOption) *cosignFixture 
 		},
 		&script.MultisigClosure{PubKeys: forfeitKeys},
 	}}
+	if f.nonInteractiveScript != nil {
+		vtxoScript.Closures = append(vtxoScript.Closures, &script.MultisigClosure{
+			PubKeys: []*btcec.PublicKey{arkade.ComputeArkadeScriptPublicKey(
+				signerKey.PubKey(), arkade.ArkadeScriptHash(f.nonInteractiveScript),
+			)},
+		})
+	}
 	if f.noExitLeaf {
 		vtxoScript.Closures = vtxoScript.Closures[1:]
 	}
 	tapscripts, err := vtxoScript.Encode()
 	require.NoError(t, err)
-	tapKey, tapTree, err := vtxoScript.TapTree()
+	tapKey, _, err := vtxoScript.TapTree()
 	require.NoError(t, err)
 	pkScript, err := script.P2TRScript(tapKey)
 	require.NoError(t, err)
 
-	leafOf := func(closure script.Closure) *psbt.TaprootTapLeafScript {
-		leafScript, err := closure.Script()
-		require.NoError(t, err)
-		proof, err := tapTree.GetTaprootMerkleProof(txscript.NewBaseTapLeaf(leafScript).TapHash())
-		require.NoError(t, err)
-		return &psbt.TaprootTapLeafScript{
-			ControlBlock: proof.ControlBlock, Script: proof.Script,
-			LeafVersion: txscript.BaseLeafVersion,
-		}
-	}
-	forfeitLeaf := leafOf(vtxoScript.ForfeitClosures()[0])
+	forfeitLeaf := tapLeafOf(t, *vtxoScript, vtxoScript.ForfeitClosures()[0])
 	var exitLeaf *psbt.TaprootTapLeafScript
 	if !f.noExitLeaf {
-		exitLeaf = leafOf(vtxoScript.ExitClosures()[0])
+		exitLeaf = tapLeafOf(t, *vtxoScript, vtxoScript.ExitClosures()[0])
 	}
 
 	amount := uint64(100_000)
@@ -1277,22 +1528,24 @@ func newCosignFixture(t *testing.T, opts ...cosignFixtureOption) *cosignFixture 
 	t.Cleanup(cancel)
 
 	f = &cosignFixture{
-		signer:      signer,
-		wallet:      wallet,
-		scanner:     scanner,
-		utxos:       utxos,
-		events:      events,
-		vtxos:       vtxos,
-		rounds:      rounds,
-		offchainTxs: offchainTxs,
-		owners:      f.owners,
-		signerKey:   signerKey,
-		exitDelay:   exitDelay,
-		noExitLeaf:  f.noExitLeaf,
-		vtxoScript:  vtxoScript,
-		tapscripts:  tapscripts,
-		pkScript:    pkScript,
-		forfeitLeaf: forfeitLeaf, exitLeaf: exitLeaf,
+		signer:               signer,
+		wallet:               wallet,
+		scanner:              scanner,
+		utxos:                utxos,
+		events:               events,
+		vtxos:                vtxos,
+		rounds:               rounds,
+		offchainTxs:          offchainTxs,
+		owners:               f.owners,
+		signerKey:            signerKey,
+		arkadeScript:         f.arkadeScript,
+		nonInteractiveScript: f.nonInteractiveScript,
+		exitDelay:            exitDelay,
+		noExitLeaf:           f.noExitLeaf,
+		vtxoScript:           vtxoScript,
+		tapscripts:           tapscripts,
+		pkScript:             pkScript,
+		forfeitLeaf:          forfeitLeaf, exitLeaf: exitLeaf,
 		fundingTx: fundingTx, fundingTxid: fundingTxid, utxo: utxo, amount: amount,
 		spendConfirmedAt: spendConfirmedAt,
 	}
@@ -1609,6 +1862,10 @@ func (f *cosignFixture) cosignTx(t *testing.T, opts ...cosignTxOption) cosignTes
 	ptx.Inputs[0].SighashType = txscript.SigHashDefault
 	ptx.Inputs[0].TaprootLeafScript = []*psbt.TaprootTapLeafScript{f.forfeitLeaf}
 	require.NoError(t, txutils.SetArkPsbtField(ptx, 0, txutils.VtxoTaprootTreeField, f.tapscripts))
+	if f.arkadeScript != nil {
+		ptx.UnsignedTx.AddTxOut(f.packetOutput(t, 0))
+		ptx.Outputs = append(ptx.Outputs, psbt.POutput{})
+	}
 	ptx.Inputs[0].TaprootScriptSpendSig = f.ownerSigs(t, ptx, 0, f.forfeitLeaf)
 
 	for _, opt := range opts {
@@ -1651,6 +1908,15 @@ func (f *cosignFixture) ownerSigs(
 		})
 	}
 	return sigs
+}
+
+// withArkadeHashes reveals hashes on input 0. Unknown fields are not signed, no resign.
+func withArkadeHashes(hashes ...[]byte) cosignTxOption {
+	return func(t *testing.T, _ *cosignFixture, ptx *psbt.Packet) {
+		require.NoError(t, txutils.SetArkPsbtField(
+			ptx, 0, txutils.ArkadeTweakField, hashes,
+		))
+	}
 }
 
 func withoutPrevout() cosignTxOption {
@@ -1758,8 +2024,65 @@ func withPrevoutScript(pkScript []byte) cosignTxOption {
 	}
 }
 
-// resign refreshes the owners signatures of the fixture input after the tx changed shape,
-// like a client signing last would.
+func (f *cosignFixture) packetOutput(t *testing.T, vin uint16) *wire.TxOut {
+	return packetTxOut(t, vin, f.arkadeScript)
+}
+
+// withPacketEntry makes the emulator packet name input vin instead of input 0.
+func withPacketEntry(vin uint16) cosignTxOption {
+	return func(t *testing.T, f *cosignFixture, ptx *psbt.Packet) {
+		for i, out := range ptx.UnsignedTx.TxOut {
+			if extension.IsExtension(out.PkScript) {
+				ptx.UnsignedTx.TxOut[i] = f.packetOutput(t, vin)
+			}
+		}
+		f.resign(t, ptx)
+	}
+}
+
+// withMalformedPacket replaces the emulator packet with a truncated one: an entry count of 1
+// and nothing after it.
+func withMalformedPacket() cosignTxOption {
+	return func(t *testing.T, f *cosignFixture, ptx *psbt.Packet) {
+		out, err := extension.Extension{
+			extension.UnknownPacket{PacketType: arkade.PacketType, Data: []byte{0x01}},
+		}.TxOut()
+		require.NoError(t, err)
+		for i, o := range ptx.UnsignedTx.TxOut {
+			if extension.IsExtension(o.PkScript) {
+				ptx.UnsignedTx.TxOut[i] = out
+			}
+		}
+		f.resign(t, ptx)
+	}
+}
+
+// withForeignSignerLeafInput appends a foreign input whose leaf names our signer key
+// without revealing its taproot tree.
+func withForeignSignerLeafInput(t *testing.T) cosignTxOption {
+	return func(t *testing.T, f *cosignFixture, ptx *psbt.Packet) {
+		funding := wire.NewMsgTx(2)
+		funding.AddTxIn(wire.NewTxIn(&wire.OutPoint{}, nil, nil))
+		funding.AddTxOut(&wire.TxOut{Value: 50_000, PkScript: f.pkScript})
+		var buf bytes.Buffer
+		require.NoError(t, funding.Serialize(&buf))
+		f.wallet.On("GetTransaction", mock.Anything, funding.TxID()).
+			Return(hex.EncodeToString(buf.Bytes()), nil).Maybe()
+		ptx.UnsignedTx.AddTxIn(wire.NewTxIn(&wire.OutPoint{Hash: funding.TxHash(), Index: 0}, nil, nil))
+		leafHash := txscript.NewBaseTapLeaf(f.forfeitLeaf.Script).TapHash()
+		ptx.Inputs = append(ptx.Inputs, psbt.PInput{
+			WitnessUtxo:       funding.TxOut[0],
+			TaprootLeafScript: []*psbt.TaprootTapLeafScript{f.forfeitLeaf},
+			TaprootScriptSpendSig: []*psbt.TaprootScriptSpendSig{{
+				XOnlyPubKey: schnorr.SerializePubKey(f.owners[0].PubKey()),
+				LeafHash:    leafHash[:],
+				Signature:   bytes.Repeat([]byte{1}, 64),
+			}},
+		})
+		f.resign(t, ptx)
+	}
+}
+
 func (f *cosignFixture) resign(t *testing.T, ptx *psbt.Packet) {
 	t.Helper()
 	if len(ptx.Inputs) == 0 || len(ptx.Inputs[0].TaprootLeafScript) == 0 ||
@@ -1885,24 +2208,20 @@ func (f *cosignFixture) registration(t *testing.T) cosignTestRegistration {
 	return cosignTestRegistration{proof: proof, message: message}
 }
 
-// cosignTestSigner records SignTransaction calls and can hold them until released.
+// cosignTestSigner records SignOnchainTx calls and can hold them until released.
 // Like the real signer client, it fails a call whose ctx is canceled by the time it returns.
 type cosignTestSigner struct {
 	ports.SignerService
-	mu          sync.Mutex
-	calls       int
-	lastIndexes []int
-	err         error
-	hold        chan struct{}
-	inflight    int
+	mu       sync.Mutex
+	calls    int
+	err      error
+	hold     chan struct{}
+	inflight int
 }
 
-func (s *cosignTestSigner) SignTransaction(
-	ctx context.Context, partialTx string, inputIndexes []int,
-) (string, error) {
+func (s *cosignTestSigner) SignOnchainTx(ctx context.Context, tx string) (string, error) {
 	s.mu.Lock()
 	s.calls++
-	s.lastIndexes = inputIndexes
 	s.inflight++
 	hold, err := s.hold, s.err
 	s.mu.Unlock()
@@ -1918,7 +2237,7 @@ func (s *cosignTestSigner) SignTransaction(
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	return partialTx, nil
+	return tx, nil
 }
 
 func (s *cosignTestSigner) waiting() int {
@@ -2388,4 +2707,93 @@ func (s contextAwareCosignTestUtxos) RemoveUtxos(
 		return err
 	}
 	return s.CosignedUtxosStore.RemoveUtxos(ctx, outpoints)
+}
+
+// arkadeIntentProof returns a proof spending a vtxo locked by
+// (client, arkade key, operator), signed by the client if clientSigns.
+func arkadeIntentProof(
+	t *testing.T, message string, operatorKey, clientKey *btcec.PrivateKey,
+	arkadeScript []byte, clientSigns, withPacket bool,
+) *intent.Proof {
+	t.Helper()
+
+	arkadePubkey := arkade.ComputeArkadeScriptPublicKey(
+		operatorKey.PubKey(), arkade.ArkadeScriptHash(arkadeScript),
+	)
+	vtxoScript := script.TapscriptsVtxoScript{Closures: []script.Closure{
+		&script.MultisigClosure{
+			PubKeys: []*btcec.PublicKey{clientKey.PubKey(), arkadePubkey, operatorKey.PubKey()},
+		},
+	}}
+	tapKey, _, err := vtxoScript.TapTree()
+	require.NoError(t, err)
+	leaf := tapLeafOf(t, vtxoScript, vtxoScript.ForfeitClosures()[0])
+	pkScript, err := script.P2TRScript(tapKey)
+	require.NoError(t, err)
+
+	outputs := []*wire.TxOut{{Value: 5_000, PkScript: pkScript}}
+	if withPacket {
+		outputs = append(outputs, packetTxOut(t, 1, arkadeScript))
+	}
+	proof, err := intent.New(message, []intent.Input{{
+		OutPoint:    &wire.OutPoint{Hash: chainhash.Hash{0xaa}},
+		WitnessUtxo: &wire.TxOut{Value: 5_000, PkScript: pkScript},
+	}}, outputs)
+	require.NoError(t, err)
+
+	proof.Inputs[0].TaprootLeafScript = []*psbt.TaprootTapLeafScript{leaf}
+	proof.Inputs[1].TaprootLeafScript = []*psbt.TaprootTapLeafScript{leaf}
+
+	if clientSigns {
+		b64, err := proof.B64Encode()
+		require.NoError(t, err)
+		ptx, err := psbt.NewFromRawBytes(strings.NewReader(signProof(t, b64, clientKey)), true)
+		require.NoError(t, err)
+		proof = &intent.Proof{Packet: *ptx}
+	}
+	return proof
+}
+
+// signProof signs every input of the b64 proof with key.
+func signProof(t *testing.T, proof string, key *btcec.PrivateKey) string {
+	t.Helper()
+
+	ptx, err := psbt.NewFromRawBytes(strings.NewReader(proof), true)
+	require.NoError(t, err)
+	fetcher, err := txutils.GetPrevOutputFetcher(ptx)
+	require.NoError(t, err)
+	sigHashes := txscript.NewTxSigHashes(ptx.UnsignedTx, fetcher)
+	for i := range ptx.Inputs {
+		require.NoError(t, txsigner.SignTapscriptInput(ptx, i, key, sigHashes))
+	}
+	b64, err := ptx.B64Encode()
+	require.NoError(t, err)
+	return b64
+}
+
+// tapLeafOf returns the leaf of closure in the taproot tree of vtxoScript.
+func tapLeafOf(
+	t *testing.T, vtxoScript script.TapscriptsVtxoScript, closure script.Closure,
+) *psbt.TaprootTapLeafScript {
+	t.Helper()
+	_, tapTree, err := vtxoScript.TapTree()
+	require.NoError(t, err)
+	leafScript, err := closure.Script()
+	require.NoError(t, err)
+	proof, err := tapTree.GetTaprootMerkleProof(txscript.NewBaseTapLeaf(leafScript).TapHash())
+	require.NoError(t, err)
+	return &psbt.TaprootTapLeafScript{
+		ControlBlock: proof.ControlBlock, Script: proof.Script,
+		LeafVersion: txscript.BaseLeafVersion,
+	}
+}
+
+// packetTxOut returns the emulator packet output naming input vin.
+func packetTxOut(t *testing.T, vin uint16, arkadeScript []byte) *wire.TxOut {
+	t.Helper()
+	packet, err := arkade.NewPacket(arkade.EmulatorEntry{Vin: vin, Script: arkadeScript})
+	require.NoError(t, err)
+	out, err := extension.Extension{packet}.TxOut()
+	require.NoError(t, err)
+	return out
 }

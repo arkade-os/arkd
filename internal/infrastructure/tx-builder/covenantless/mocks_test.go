@@ -367,6 +367,7 @@ func (m *mockedWallet) RescanUtxos(ctx context.Context, outs []wire.OutPoint) er
 
 // staticSigner is a minimal SignerService that always returns the given pubkey.
 type staticSigner struct {
+	ports.SignerService
 	pubkey *btcec.PublicKey
 }
 
@@ -377,7 +378,4 @@ func (s *staticSigner) GetDeprecatedPubkeys(
 	_ context.Context,
 ) ([]ports.DeprecatedSignerPubkey, error) {
 	return nil, nil
-}
-func (s *staticSigner) SignTransaction(_ context.Context, _ string, _ []int) (string, error) {
-	return "", nil
 }

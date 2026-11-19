@@ -7,7 +7,6 @@
 package signerv1
 
 import (
-	_ "github.com/meshapi/grpc-api-gateway/api"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 	reflect "reflect"
@@ -243,28 +242,30 @@ func (x *DeprecatedSigner) GetCutoffDate() int64 {
 	return 0
 }
 
-type SignTransactionRequest struct {
+// Vtxo identifies a spent vtxo and its expiry, read by OP_PUSHEXPIRY.
+type Vtxo struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	PartialTx     string                 `protobuf:"bytes,1,opt,name=partial_tx,json=partialTx,proto3" json:"partial_tx,omitempty"`
-	InputIndexes  []int32                `protobuf:"varint,2,rep,packed,name=input_indexes,json=inputIndexes,proto3" json:"input_indexes,omitempty"`
+	Txid          string                 `protobuf:"bytes,1,opt,name=txid,proto3" json:"txid,omitempty"`
+	Vout          uint32                 `protobuf:"varint,2,opt,name=vout,proto3" json:"vout,omitempty"`
+	ExpiresAt     int64                  `protobuf:"varint,3,opt,name=expires_at,json=expiresAt,proto3" json:"expires_at,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
-func (x *SignTransactionRequest) Reset() {
-	*x = SignTransactionRequest{}
+func (x *Vtxo) Reset() {
+	*x = Vtxo{}
 	mi := &file_signer_v1_service_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *SignTransactionRequest) String() string {
+func (x *Vtxo) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*SignTransactionRequest) ProtoMessage() {}
+func (*Vtxo) ProtoMessage() {}
 
-func (x *SignTransactionRequest) ProtoReflect() protoreflect.Message {
+func (x *Vtxo) ProtoReflect() protoreflect.Message {
 	mi := &file_signer_v1_service_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
@@ -276,47 +277,472 @@ func (x *SignTransactionRequest) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use SignTransactionRequest.ProtoReflect.Descriptor instead.
-func (*SignTransactionRequest) Descriptor() ([]byte, []int) {
+// Deprecated: Use Vtxo.ProtoReflect.Descriptor instead.
+func (*Vtxo) Descriptor() ([]byte, []int) {
 	return file_signer_v1_service_proto_rawDescGZIP(), []int{5}
 }
 
-func (x *SignTransactionRequest) GetPartialTx() string {
+func (x *Vtxo) GetTxid() string {
 	if x != nil {
-		return x.PartialTx
+		return x.Txid
 	}
 	return ""
 }
 
-func (x *SignTransactionRequest) GetInputIndexes() []int32 {
+func (x *Vtxo) GetVout() uint32 {
 	if x != nil {
-		return x.InputIndexes
+		return x.Vout
+	}
+	return 0
+}
+
+func (x *Vtxo) GetExpiresAt() int64 {
+	if x != nil {
+		return x.ExpiresAt
+	}
+	return 0
+}
+
+type SignOffchainTxRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	ArkTx         string                 `protobuf:"bytes,1,opt,name=ark_tx,json=arkTx,proto3" json:"ark_tx,omitempty"`
+	CheckpointTxs []string               `protobuf:"bytes,2,rep,name=checkpoint_txs,json=checkpointTxs,proto3" json:"checkpoint_txs,omitempty"`
+	Vtxos         []*Vtxo                `protobuf:"bytes,3,rep,name=vtxos,proto3" json:"vtxos,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SignOffchainTxRequest) Reset() {
+	*x = SignOffchainTxRequest{}
+	mi := &file_signer_v1_service_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SignOffchainTxRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SignOffchainTxRequest) ProtoMessage() {}
+
+func (x *SignOffchainTxRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_signer_v1_service_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SignOffchainTxRequest.ProtoReflect.Descriptor instead.
+func (*SignOffchainTxRequest) Descriptor() ([]byte, []int) {
+	return file_signer_v1_service_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *SignOffchainTxRequest) GetArkTx() string {
+	if x != nil {
+		return x.ArkTx
+	}
+	return ""
+}
+
+func (x *SignOffchainTxRequest) GetCheckpointTxs() []string {
+	if x != nil {
+		return x.CheckpointTxs
 	}
 	return nil
 }
 
-type SignTransactionResponse struct {
+func (x *SignOffchainTxRequest) GetVtxos() []*Vtxo {
+	if x != nil {
+		return x.Vtxos
+	}
+	return nil
+}
+
+type SignOffchainTxResponse struct {
+	state               protoimpl.MessageState `protogen:"open.v1"`
+	SignedArkTx         string                 `protobuf:"bytes,1,opt,name=signed_ark_tx,json=signedArkTx,proto3" json:"signed_ark_tx,omitempty"`
+	SignedCheckpointTxs []string               `protobuf:"bytes,2,rep,name=signed_checkpoint_txs,json=signedCheckpointTxs,proto3" json:"signed_checkpoint_txs,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
+}
+
+func (x *SignOffchainTxResponse) Reset() {
+	*x = SignOffchainTxResponse{}
+	mi := &file_signer_v1_service_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SignOffchainTxResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SignOffchainTxResponse) ProtoMessage() {}
+
+func (x *SignOffchainTxResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_signer_v1_service_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SignOffchainTxResponse.ProtoReflect.Descriptor instead.
+func (*SignOffchainTxResponse) Descriptor() ([]byte, []int) {
+	return file_signer_v1_service_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *SignOffchainTxResponse) GetSignedArkTx() string {
+	if x != nil {
+		return x.SignedArkTx
+	}
+	return ""
+}
+
+func (x *SignOffchainTxResponse) GetSignedCheckpointTxs() []string {
+	if x != nil {
+		return x.SignedCheckpointTxs
+	}
+	return nil
+}
+
+type SignIntentRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Intent        *Intent                `protobuf:"bytes,1,opt,name=intent,proto3" json:"intent,omitempty"`
+	Vtxos         []*Vtxo                `protobuf:"bytes,3,rep,name=vtxos,proto3" json:"vtxos,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SignIntentRequest) Reset() {
+	*x = SignIntentRequest{}
+	mi := &file_signer_v1_service_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SignIntentRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SignIntentRequest) ProtoMessage() {}
+
+func (x *SignIntentRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_signer_v1_service_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SignIntentRequest.ProtoReflect.Descriptor instead.
+func (*SignIntentRequest) Descriptor() ([]byte, []int) {
+	return file_signer_v1_service_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *SignIntentRequest) GetIntent() *Intent {
+	if x != nil {
+		return x.Intent
+	}
+	return nil
+}
+
+func (x *SignIntentRequest) GetVtxos() []*Vtxo {
+	if x != nil {
+		return x.Vtxos
+	}
+	return nil
+}
+
+type SignIntentResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	SignedProof   string                 `protobuf:"bytes,1,opt,name=signed_proof,json=signedProof,proto3" json:"signed_proof,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SignIntentResponse) Reset() {
+	*x = SignIntentResponse{}
+	mi := &file_signer_v1_service_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SignIntentResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SignIntentResponse) ProtoMessage() {}
+
+func (x *SignIntentResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_signer_v1_service_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SignIntentResponse.ProtoReflect.Descriptor instead.
+func (*SignIntentResponse) Descriptor() ([]byte, []int) {
+	return file_signer_v1_service_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *SignIntentResponse) GetSignedProof() string {
+	if x != nil {
+		return x.SignedProof
+	}
+	return ""
+}
+
+type Intent struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Proof         string                 `protobuf:"bytes,1,opt,name=proof,proto3" json:"proof,omitempty"`
+	Message       string                 `protobuf:"bytes,2,opt,name=message,proto3" json:"message,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Intent) Reset() {
+	*x = Intent{}
+	mi := &file_signer_v1_service_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Intent) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Intent) ProtoMessage() {}
+
+func (x *Intent) ProtoReflect() protoreflect.Message {
+	mi := &file_signer_v1_service_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Intent.ProtoReflect.Descriptor instead.
+func (*Intent) Descriptor() ([]byte, []int) {
+	return file_signer_v1_service_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *Intent) GetProof() string {
+	if x != nil {
+		return x.Proof
+	}
+	return ""
+}
+
+func (x *Intent) GetMessage() string {
+	if x != nil {
+		return x.Message
+	}
+	return ""
+}
+
+// intents are those of the batch carrying an emulator packet, they approve
+// the forfeit and commitment inputs the signer signs tweaked.
+type SignBatchFinalizationRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	CommitmentTx  string                 `protobuf:"bytes,1,opt,name=commitment_tx,json=commitmentTx,proto3" json:"commitment_tx,omitempty"`
+	ForfeitTxs    []string               `protobuf:"bytes,2,rep,name=forfeit_txs,json=forfeitTxs,proto3" json:"forfeit_txs,omitempty"`
+	Intents       []*Intent              `protobuf:"bytes,4,rep,name=intents,proto3" json:"intents,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SignBatchFinalizationRequest) Reset() {
+	*x = SignBatchFinalizationRequest{}
+	mi := &file_signer_v1_service_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SignBatchFinalizationRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SignBatchFinalizationRequest) ProtoMessage() {}
+
+func (x *SignBatchFinalizationRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_signer_v1_service_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SignBatchFinalizationRequest.ProtoReflect.Descriptor instead.
+func (*SignBatchFinalizationRequest) Descriptor() ([]byte, []int) {
+	return file_signer_v1_service_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *SignBatchFinalizationRequest) GetCommitmentTx() string {
+	if x != nil {
+		return x.CommitmentTx
+	}
+	return ""
+}
+
+func (x *SignBatchFinalizationRequest) GetForfeitTxs() []string {
+	if x != nil {
+		return x.ForfeitTxs
+	}
+	return nil
+}
+
+func (x *SignBatchFinalizationRequest) GetIntents() []*Intent {
+	if x != nil {
+		return x.Intents
+	}
+	return nil
+}
+
+type SignBatchFinalizationResponse struct {
+	state              protoimpl.MessageState `protogen:"open.v1"`
+	SignedCommitmentTx string                 `protobuf:"bytes,1,opt,name=signed_commitment_tx,json=signedCommitmentTx,proto3" json:"signed_commitment_tx,omitempty"`
+	SignedForfeitTxs   []string               `protobuf:"bytes,2,rep,name=signed_forfeit_txs,json=signedForfeitTxs,proto3" json:"signed_forfeit_txs,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
+}
+
+func (x *SignBatchFinalizationResponse) Reset() {
+	*x = SignBatchFinalizationResponse{}
+	mi := &file_signer_v1_service_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SignBatchFinalizationResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SignBatchFinalizationResponse) ProtoMessage() {}
+
+func (x *SignBatchFinalizationResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_signer_v1_service_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SignBatchFinalizationResponse.ProtoReflect.Descriptor instead.
+func (*SignBatchFinalizationResponse) Descriptor() ([]byte, []int) {
+	return file_signer_v1_service_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *SignBatchFinalizationResponse) GetSignedCommitmentTx() string {
+	if x != nil {
+		return x.SignedCommitmentTx
+	}
+	return ""
+}
+
+func (x *SignBatchFinalizationResponse) GetSignedForfeitTxs() []string {
+	if x != nil {
+		return x.SignedForfeitTxs
+	}
+	return nil
+}
+
+type SignOnchainTxRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Tx            string                 `protobuf:"bytes,1,opt,name=tx,proto3" json:"tx,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SignOnchainTxRequest) Reset() {
+	*x = SignOnchainTxRequest{}
+	mi := &file_signer_v1_service_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SignOnchainTxRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SignOnchainTxRequest) ProtoMessage() {}
+
+func (x *SignOnchainTxRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_signer_v1_service_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SignOnchainTxRequest.ProtoReflect.Descriptor instead.
+func (*SignOnchainTxRequest) Descriptor() ([]byte, []int) {
+	return file_signer_v1_service_proto_rawDescGZIP(), []int{13}
+}
+
+func (x *SignOnchainTxRequest) GetTx() string {
+	if x != nil {
+		return x.Tx
+	}
+	return ""
+}
+
+type SignOnchainTxResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	SignedTx      string                 `protobuf:"bytes,1,opt,name=signed_tx,json=signedTx,proto3" json:"signed_tx,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
-func (x *SignTransactionResponse) Reset() {
-	*x = SignTransactionResponse{}
-	mi := &file_signer_v1_service_proto_msgTypes[6]
+func (x *SignOnchainTxResponse) Reset() {
+	*x = SignOnchainTxResponse{}
+	mi := &file_signer_v1_service_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *SignTransactionResponse) String() string {
+func (x *SignOnchainTxResponse) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*SignTransactionResponse) ProtoMessage() {}
+func (*SignOnchainTxResponse) ProtoMessage() {}
 
-func (x *SignTransactionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_signer_v1_service_proto_msgTypes[6]
+func (x *SignOnchainTxResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_signer_v1_service_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -327,12 +753,12 @@ func (x *SignTransactionResponse) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use SignTransactionResponse.ProtoReflect.Descriptor instead.
-func (*SignTransactionResponse) Descriptor() ([]byte, []int) {
-	return file_signer_v1_service_proto_rawDescGZIP(), []int{6}
+// Deprecated: Use SignOnchainTxResponse.ProtoReflect.Descriptor instead.
+func (*SignOnchainTxResponse) Descriptor() ([]byte, []int) {
+	return file_signer_v1_service_proto_rawDescGZIP(), []int{14}
 }
 
-func (x *SignTransactionResponse) GetSignedTx() string {
+func (x *SignOnchainTxResponse) GetSignedTx() string {
 	if x != nil {
 		return x.SignedTx
 	}
@@ -343,7 +769,7 @@ var File_signer_v1_service_proto protoreflect.FileDescriptor
 
 const file_signer_v1_service_proto_rawDesc = "" +
 	"\n" +
-	"\x17signer/v1/service.proto\x12\tsigner.v1\x1a!meshapi/gateway/annotations.proto\"\x12\n" +
+	"\x17signer/v1/service.proto\x12\tsigner.v1\"\x12\n" +
 	"\x10GetStatusRequest\")\n" +
 	"\x11GetStatusResponse\x12\x14\n" +
 	"\x05ready\x18\x01 \x01(\bR\x05ready\"\x12\n" +
@@ -354,19 +780,47 @@ const file_signer_v1_service_proto_rawDesc = "" +
 	"\x10DeprecatedSigner\x12\x16\n" +
 	"\x06pubkey\x18\x01 \x01(\tR\x06pubkey\x12\x1f\n" +
 	"\vcutoff_date\x18\x02 \x01(\x03R\n" +
-	"cutoffDate\"\\\n" +
-	"\x16SignTransactionRequest\x12\x1d\n" +
+	"cutoffDate\"M\n" +
+	"\x04Vtxo\x12\x12\n" +
+	"\x04txid\x18\x01 \x01(\tR\x04txid\x12\x12\n" +
+	"\x04vout\x18\x02 \x01(\rR\x04vout\x12\x1d\n" +
 	"\n" +
-	"partial_tx\x18\x01 \x01(\tR\tpartialTx\x12#\n" +
-	"\rinput_indexes\x18\x02 \x03(\x05R\finputIndexes\"6\n" +
-	"\x17SignTransactionResponse\x12\x1b\n" +
-	"\tsigned_tx\x18\x01 \x01(\tR\bsignedTx2\xb9\x02\n" +
-	"\rSignerService\x12W\n" +
-	"\tGetStatus\x12\x1b.signer.v1.GetStatusRequest\x1a\x1c.signer.v1.GetStatusResponse\"\x0f\xb2J\f\x12\n" +
-	"/v1/status\x12W\n" +
-	"\tGetPubkey\x12\x1b.signer.v1.GetPubkeyRequest\x1a\x1c.signer.v1.GetPubkeyResponse\"\x0f\xb2J\f\x12\n" +
-	"/v1/pubkey\x12v\n" +
-	"\x0fSignTransaction\x12!.signer.v1.SignTransactionRequest\x1a\".signer.v1.SignTransactionResponse\"\x1c\xb2J\x19B\x01*\"\x14/v1/sign-transactionB\x90\x01\n" +
+	"expires_at\x18\x03 \x01(\x03R\texpiresAt\"|\n" +
+	"\x15SignOffchainTxRequest\x12\x15\n" +
+	"\x06ark_tx\x18\x01 \x01(\tR\x05arkTx\x12%\n" +
+	"\x0echeckpoint_txs\x18\x02 \x03(\tR\rcheckpointTxs\x12%\n" +
+	"\x05vtxos\x18\x03 \x03(\v2\x0f.signer.v1.VtxoR\x05vtxos\"p\n" +
+	"\x16SignOffchainTxResponse\x12\"\n" +
+	"\rsigned_ark_tx\x18\x01 \x01(\tR\vsignedArkTx\x122\n" +
+	"\x15signed_checkpoint_txs\x18\x02 \x03(\tR\x13signedCheckpointTxs\"e\n" +
+	"\x11SignIntentRequest\x12)\n" +
+	"\x06intent\x18\x01 \x01(\v2\x11.signer.v1.IntentR\x06intent\x12%\n" +
+	"\x05vtxos\x18\x03 \x03(\v2\x0f.signer.v1.VtxoR\x05vtxos\"7\n" +
+	"\x12SignIntentResponse\x12!\n" +
+	"\fsigned_proof\x18\x01 \x01(\tR\vsignedProof\"8\n" +
+	"\x06Intent\x12\x14\n" +
+	"\x05proof\x18\x01 \x01(\tR\x05proof\x12\x18\n" +
+	"\amessage\x18\x02 \x01(\tR\amessage\"\x91\x01\n" +
+	"\x1cSignBatchFinalizationRequest\x12#\n" +
+	"\rcommitment_tx\x18\x01 \x01(\tR\fcommitmentTx\x12\x1f\n" +
+	"\vforfeit_txs\x18\x02 \x03(\tR\n" +
+	"forfeitTxs\x12+\n" +
+	"\aintents\x18\x04 \x03(\v2\x11.signer.v1.IntentR\aintents\"\x7f\n" +
+	"\x1dSignBatchFinalizationResponse\x120\n" +
+	"\x14signed_commitment_tx\x18\x01 \x01(\tR\x12signedCommitmentTx\x12,\n" +
+	"\x12signed_forfeit_txs\x18\x02 \x03(\tR\x10signedForfeitTxs\"&\n" +
+	"\x14SignOnchainTxRequest\x12\x0e\n" +
+	"\x02tx\x18\x01 \x01(\tR\x02tx\"4\n" +
+	"\x15SignOnchainTxResponse\x12\x1b\n" +
+	"\tsigned_tx\x18\x01 \x01(\tR\bsignedTx2\x8d\x04\n" +
+	"\rSignerService\x12H\n" +
+	"\tGetStatus\x12\x1b.signer.v1.GetStatusRequest\x1a\x1c.signer.v1.GetStatusResponse\"\x00\x12H\n" +
+	"\tGetPubkey\x12\x1b.signer.v1.GetPubkeyRequest\x1a\x1c.signer.v1.GetPubkeyResponse\"\x00\x12W\n" +
+	"\x0eSignOffchainTx\x12 .signer.v1.SignOffchainTxRequest\x1a!.signer.v1.SignOffchainTxResponse\"\x00\x12K\n" +
+	"\n" +
+	"SignIntent\x12\x1c.signer.v1.SignIntentRequest\x1a\x1d.signer.v1.SignIntentResponse\"\x00\x12l\n" +
+	"\x15SignBatchFinalization\x12'.signer.v1.SignBatchFinalizationRequest\x1a(.signer.v1.SignBatchFinalizationResponse\"\x00\x12T\n" +
+	"\rSignOnchainTx\x12\x1f.signer.v1.SignOnchainTxRequest\x1a .signer.v1.SignOnchainTxResponse\"\x00B\x90\x01\n" +
 	"\rcom.signer.v1B\fServiceProtoP\x01Z,github.com/arkade-os/arkd/signer/v1;signerv1\xa2\x02\x03SXX\xaa\x02\tSigner.V1\xca\x02\tSigner\\V1\xe2\x02\x15Signer\\V1\\GPBMetadata\xea\x02\n" +
 	"Signer::V1b\x06proto3"
 
@@ -382,29 +836,47 @@ func file_signer_v1_service_proto_rawDescGZIP() []byte {
 	return file_signer_v1_service_proto_rawDescData
 }
 
-var file_signer_v1_service_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
+var file_signer_v1_service_proto_msgTypes = make([]protoimpl.MessageInfo, 15)
 var file_signer_v1_service_proto_goTypes = []any{
-	(*GetStatusRequest)(nil),        // 0: signer.v1.GetStatusRequest
-	(*GetStatusResponse)(nil),       // 1: signer.v1.GetStatusResponse
-	(*GetPubkeyRequest)(nil),        // 2: signer.v1.GetPubkeyRequest
-	(*GetPubkeyResponse)(nil),       // 3: signer.v1.GetPubkeyResponse
-	(*DeprecatedSigner)(nil),        // 4: signer.v1.DeprecatedSigner
-	(*SignTransactionRequest)(nil),  // 5: signer.v1.SignTransactionRequest
-	(*SignTransactionResponse)(nil), // 6: signer.v1.SignTransactionResponse
+	(*GetStatusRequest)(nil),              // 0: signer.v1.GetStatusRequest
+	(*GetStatusResponse)(nil),             // 1: signer.v1.GetStatusResponse
+	(*GetPubkeyRequest)(nil),              // 2: signer.v1.GetPubkeyRequest
+	(*GetPubkeyResponse)(nil),             // 3: signer.v1.GetPubkeyResponse
+	(*DeprecatedSigner)(nil),              // 4: signer.v1.DeprecatedSigner
+	(*Vtxo)(nil),                          // 5: signer.v1.Vtxo
+	(*SignOffchainTxRequest)(nil),         // 6: signer.v1.SignOffchainTxRequest
+	(*SignOffchainTxResponse)(nil),        // 7: signer.v1.SignOffchainTxResponse
+	(*SignIntentRequest)(nil),             // 8: signer.v1.SignIntentRequest
+	(*SignIntentResponse)(nil),            // 9: signer.v1.SignIntentResponse
+	(*Intent)(nil),                        // 10: signer.v1.Intent
+	(*SignBatchFinalizationRequest)(nil),  // 11: signer.v1.SignBatchFinalizationRequest
+	(*SignBatchFinalizationResponse)(nil), // 12: signer.v1.SignBatchFinalizationResponse
+	(*SignOnchainTxRequest)(nil),          // 13: signer.v1.SignOnchainTxRequest
+	(*SignOnchainTxResponse)(nil),         // 14: signer.v1.SignOnchainTxResponse
 }
 var file_signer_v1_service_proto_depIdxs = []int32{
-	4, // 0: signer.v1.GetPubkeyResponse.deprecated_signers:type_name -> signer.v1.DeprecatedSigner
-	0, // 1: signer.v1.SignerService.GetStatus:input_type -> signer.v1.GetStatusRequest
-	2, // 2: signer.v1.SignerService.GetPubkey:input_type -> signer.v1.GetPubkeyRequest
-	5, // 3: signer.v1.SignerService.SignTransaction:input_type -> signer.v1.SignTransactionRequest
-	1, // 4: signer.v1.SignerService.GetStatus:output_type -> signer.v1.GetStatusResponse
-	3, // 5: signer.v1.SignerService.GetPubkey:output_type -> signer.v1.GetPubkeyResponse
-	6, // 6: signer.v1.SignerService.SignTransaction:output_type -> signer.v1.SignTransactionResponse
-	4, // [4:7] is the sub-list for method output_type
-	1, // [1:4] is the sub-list for method input_type
-	1, // [1:1] is the sub-list for extension type_name
-	1, // [1:1] is the sub-list for extension extendee
-	0, // [0:1] is the sub-list for field type_name
+	4,  // 0: signer.v1.GetPubkeyResponse.deprecated_signers:type_name -> signer.v1.DeprecatedSigner
+	5,  // 1: signer.v1.SignOffchainTxRequest.vtxos:type_name -> signer.v1.Vtxo
+	10, // 2: signer.v1.SignIntentRequest.intent:type_name -> signer.v1.Intent
+	5,  // 3: signer.v1.SignIntentRequest.vtxos:type_name -> signer.v1.Vtxo
+	10, // 4: signer.v1.SignBatchFinalizationRequest.intents:type_name -> signer.v1.Intent
+	0,  // 5: signer.v1.SignerService.GetStatus:input_type -> signer.v1.GetStatusRequest
+	2,  // 6: signer.v1.SignerService.GetPubkey:input_type -> signer.v1.GetPubkeyRequest
+	6,  // 7: signer.v1.SignerService.SignOffchainTx:input_type -> signer.v1.SignOffchainTxRequest
+	8,  // 8: signer.v1.SignerService.SignIntent:input_type -> signer.v1.SignIntentRequest
+	11, // 9: signer.v1.SignerService.SignBatchFinalization:input_type -> signer.v1.SignBatchFinalizationRequest
+	13, // 10: signer.v1.SignerService.SignOnchainTx:input_type -> signer.v1.SignOnchainTxRequest
+	1,  // 11: signer.v1.SignerService.GetStatus:output_type -> signer.v1.GetStatusResponse
+	3,  // 12: signer.v1.SignerService.GetPubkey:output_type -> signer.v1.GetPubkeyResponse
+	7,  // 13: signer.v1.SignerService.SignOffchainTx:output_type -> signer.v1.SignOffchainTxResponse
+	9,  // 14: signer.v1.SignerService.SignIntent:output_type -> signer.v1.SignIntentResponse
+	12, // 15: signer.v1.SignerService.SignBatchFinalization:output_type -> signer.v1.SignBatchFinalizationResponse
+	14, // 16: signer.v1.SignerService.SignOnchainTx:output_type -> signer.v1.SignOnchainTxResponse
+	11, // [11:17] is the sub-list for method output_type
+	5,  // [5:11] is the sub-list for method input_type
+	5,  // [5:5] is the sub-list for extension type_name
+	5,  // [5:5] is the sub-list for extension extendee
+	0,  // [0:5] is the sub-list for field type_name
 }
 
 func init() { file_signer_v1_service_proto_init() }
@@ -418,7 +890,7 @@ func file_signer_v1_service_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_signer_v1_service_proto_rawDesc), len(file_signer_v1_service_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   7,
+			NumMessages:   15,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

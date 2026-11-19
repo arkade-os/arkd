@@ -53,7 +53,7 @@ func TestValidateVtxoInput(t *testing.T) {
 			t.Run(tt.name, func(t *testing.T) {
 				tapscripts, tapKey := newVtxoScript(t, signer, tt.exit)
 				appErr := svc.validateVtxoInput(
-					tapscripts, tapKey, time.Now().Unix(), "intent", 1, settings,
+					tapscripts, tapKey, time.Now().Unix(), "intent", 1, settings, nil,
 				)
 				require.NoError(t, appErr)
 			})
@@ -80,7 +80,7 @@ func TestValidateVtxoInput(t *testing.T) {
 					tapKey = owner
 				}
 				appErr := svc.validateVtxoInput(
-					tapscripts, tapKey, time.Now().Unix(), "intent", 1, settings,
+					tapscripts, tapKey, time.Now().Unix(), "intent", 1, settings, nil,
 				)
 				require.ErrorContains(t, appErr, tt.expectedErr)
 			})

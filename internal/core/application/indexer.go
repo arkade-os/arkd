@@ -22,6 +22,7 @@ import (
 	"github.com/arkade-os/arkd/pkg/ark-lib/intent"
 	"github.com/arkade-os/arkd/pkg/ark-lib/script"
 	"github.com/arkade-os/arkd/pkg/ark-lib/tree"
+	arkerrors "github.com/arkade-os/arkd/pkg/errors"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
 	"github.com/btcsuite/btcd/chainhash/v2"
@@ -1012,8 +1013,9 @@ func (i *indexerService) getVirtualTxs(
 }
 
 func (i *indexerService) stripSignerSignatures(virtualTxs []string) error {
-	signerPubkeys := make([][]byte, 0)
-	for _, pk := range i.allSignerPubkeys() {
+	signers := i.allSignerPubkeys()
+	signerPubkeys := make([][]byte, 0, len(signers))
+	for _, pk := range signers {
 		signerPubkeys = append(signerPubkeys, schnorr.SerializePubKey(pk))
 	}
 
@@ -1029,6 +1031,17 @@ func (i *indexerService) stripSignerSignatures(virtualTxs []string) error {
 			if len(ptx.Inputs[j].TaprootKeySpendSig) > 0 {
 				ptx.Inputs[j].TaprootKeySpendSig = nil
 				continue
+			}
+
+			// a leaf naming no plain signer key names it tweaked: withhold its signatures
+			if leaf := ptx.Inputs[j].TaprootLeafScript; len(leaf) > 0 {
+				leafKeys, _ := domain.ForfeitLeafPubkeys(leaf[0].Script)
+				if !slices.ContainsFunc(signers, func(pk *btcec.PublicKey) bool {
+					return containsPubkey(leafKeys, pk)
+				}) {
+					ptx.Inputs[j].TaprootScriptSpendSig = nil
+					continue
+				}
 			}
 
 			newSigs := make([]*psbt.TaprootScriptSpendSig, 0)
@@ -1073,8 +1086,18 @@ func (i *indexerService) validateIntent(ctx context.Context, intentToValidate In
 		return fmt.Errorf("not enough inputs in intent tx, expected at least 2")
 	}
 
+	signerPubkeys := i.allSignerPubkeys()
+	arkadeKeys, err := arkadePubkeys(ptx.UnsignedTx, signerPubkeys)
+	if err != nil {
+		return arkerrors.INVALID_INTENT_PROOF.New("invalid emulator packet: %w", err).
+			WithMetadata(arkerrors.InvalidIntentProofMetadata{
+				Proof:   intentToValidate.Proof,
+				Message: intentToValidate.Message,
+			})
+	}
+
 	if err := intent.Verify(
-		intentToValidate.Proof, intentToValidate.Message, i.allSignerPubkeys(),
+		intentToValidate.Proof, intentToValidate.Message, append(signerPubkeys, arkadeKeys...),
 	); err != nil {
 		return err
 	}

@@ -1,6 +1,7 @@
 package application
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -8,14 +9,21 @@ import (
 	"testing"
 	"time"
 
+	signerv1 "github.com/arkade-os/arkd/api-spec/protobuf/gen/signer/v1"
 	"github.com/arkade-os/arkd/internal/core/domain"
 	"github.com/arkade-os/arkd/internal/core/ports"
 	txbuilder "github.com/arkade-os/arkd/internal/infrastructure/tx-builder/covenantless"
 	arklib "github.com/arkade-os/arkd/pkg/ark-lib"
+	"github.com/arkade-os/arkd/pkg/ark-lib/intent"
 	"github.com/arkade-os/arkd/pkg/ark-lib/script"
 	"github.com/arkade-os/arkd/pkg/ark-lib/tree"
 	"github.com/arkade-os/arkd/pkg/ark-lib/txsigner"
 	"github.com/arkade-os/arkd/pkg/ark-lib/txutils"
+	signerapp "github.com/arkade-os/arkd/pkg/arkd-signer/core/application"
+	signerdomain "github.com/arkade-os/arkd/pkg/arkd-signer/core/domain"
+	signerhandlers "github.com/arkade-os/arkd/pkg/arkd-signer/interface/grpc/handlers"
+	"github.com/arkade-os/emulator/pkg/arkade"
+	"github.com/arkade-os/emulator/pkg/emulator"
 	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
@@ -28,84 +36,116 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestReactToFraudForfeitRetry(t *testing.T) {
-	rejection := errors.New(`submitpackage failed: package_msg="transaction failed"; wtxid forfeit: mandatory-script-verify-flag-failed`)
-	tests := []struct {
-		name           string
-		vtxoIndex      int
-		broadcastErrs  []error
-		signerErr      error
-		invalidVtxo    bool
-		wantBroadcasts int
-		wantSigns      int
-		wantErr        string
-	}{
-		{name: "accepted", wantBroadcasts: 1},
-		{name: "rejected then accepted", broadcastErrs: []error{rejection}, wantBroadcasts: 2, wantSigns: 1},
-		{name: "connector first", vtxoIndex: 1, broadcastErrs: []error{rejection}, wantBroadcasts: 2, wantSigns: 1},
-		{name: "retry rejected", broadcastErrs: []error{rejection, rejection}, wantBroadcasts: 2, wantSigns: 1, wantErr: "failed to broadcast rebuilt forfeit tx"},
-		{name: "unrelated failure", broadcastErrs: []error{errors.New("connection refused")}, wantBroadcasts: 1, wantErr: "connection refused"},
-		{name: "rebuild fails", broadcastErrs: []error{rejection}, invalidVtxo: true, wantBroadcasts: 1, wantErr: "failed to rebuild forfeit tx"},
-		{name: "signing fails", broadcastErrs: []error{rejection}, signerErr: errors.New("signer unavailable"), wantBroadcasts: 1, wantSigns: 1, wantErr: "signer unavailable"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			f := newFraudForfeitFixture(t, tt.vtxoIndex)
-			f.wallet.broadcastErrs = tt.broadcastErrs
-			f.signer.err = tt.signerErr
-			if len(tt.broadcastErrs) == 0 {
-				f.round.ForfeitTxs[0].Tx = f.signer.returnTx
-			}
-			if tt.invalidVtxo {
-				f.vtxo.Amount++
-			}
+func TestReactToFraud(t *testing.T) {
+	rejection := errors.New(
+		`submitpackage failed: package_msg="transaction failed"; ` +
+			`wtxid forfeit: mandatory-script-verify-flag-failed`,
+	)
 
-			err := f.service.reactToFraud(t.Context(), f.vtxo, newKeyedMutex())
-			if tt.wantErr != "" {
-				require.ErrorContains(t, err, tt.wantErr)
-			} else {
-				require.NoError(t, err)
-			}
-			require.Len(t, f.wallet.broadcasts, tt.wantBroadcasts)
-			require.Equal(t, tt.wantSigns, f.signer.calls)
-			require.Equal(t, 1, f.wallet.coinSelections, "retry must reuse the fee-paying child")
-			if tt.wantSigns > 0 {
-				require.Equal(t, f.userSigned, f.signer.lastTx,
-					"keep both users' signatures and the spending proof, dropping all operator signatures and other metadata")
-			}
-			if tt.wantBroadcasts == 2 {
-				first := decodeForfeitBroadcast(t, f.wallet.broadcasts[0][0])
-				retry := decodeForfeitBroadcast(t, f.wallet.broadcasts[1][0])
-				require.Equal(t, first.TxHash(), retry.TxHash())
-				require.NotEqual(t, first.WitnessHash(), retry.WitnessHash())
-				require.Equal(t, f.wallet.broadcasts[0][1], f.wallet.broadcasts[1][1])
-				prevouts, err := txutils.GetPrevOutputFetcher(f.packet)
-				require.NoError(t, err)
-				for i, in := range f.packet.Inputs {
-					engine, err := txscript.NewEngine(
-						in.WitnessUtxo.PkScript, retry, i, txscript.StandardVerifyFlags,
-						nil, txscript.NewTxSigHashes(retry, prevouts), in.WitnessUtxo.Value, prevouts,
-					)
-					require.NoError(t, err)
-					require.NoError(t, engine.Execute(), "rebuilt forfeit must have valid witnesses")
+	t.Run("valid", func(t *testing.T) {
+		tests := []struct {
+			name           string
+			vtxoIndex      int
+			broadcastErrs  []error
+			userSignedOnly bool
+			tweaked        bool
+			wantBroadcasts int
+			wantSigns      int
+		}{
+			{name: "accepted", wantBroadcasts: 1},
+			{name: "legacy unsigned", userSignedOnly: true, wantBroadcasts: 1, wantSigns: 1},
+			{
+				name: "arkade missing signature", userSignedOnly: true, tweaked: true,
+				wantBroadcasts: 1, wantSigns: 1,
+			},
+			{
+				name: "arkade corrupt signature", tweaked: true, broadcastErrs: []error{rejection},
+				wantBroadcasts: 2, wantSigns: 1,
+			},
+			{
+				name: "rejected then accepted", broadcastErrs: []error{rejection},
+				wantBroadcasts: 2, wantSigns: 1,
+			},
+			{
+				name: "connector first", vtxoIndex: 1, broadcastErrs: []error{rejection},
+				wantBroadcasts: 2, wantSigns: 1,
+			},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				f := newFraudForfeitFixture(t, tt.vtxoIndex, tt.tweaked)
+				f.wallet.broadcastErrs = tt.broadcastErrs
+				if tt.userSignedOnly {
+					f.round.ForfeitTxs[0].Tx = f.userSigned
+				} else if len(tt.broadcastErrs) == 0 {
+					f.round.ForfeitTxs[0].Tx = f.signedForfeit
 				}
-			}
-		})
-	}
+
+				err := f.service.reactToFraud(t.Context(), f.vtxo, newKeyedMutex())
+				require.NoError(t, err)
+				f.requireResult(t, tt.wantBroadcasts, tt.wantSigns)
+			})
+		}
+	})
+
+	t.Run("invalid", func(t *testing.T) {
+		tests := []struct {
+			name           string
+			broadcastErrs  []error
+			signerErr      error
+			invalidVtxo    bool
+			wantBroadcasts int
+			wantSigns      int
+			wantErr        string
+		}{
+			{
+				name: "retry rejected", broadcastErrs: []error{rejection, rejection},
+				wantBroadcasts: 2, wantSigns: 1, wantErr: "failed to broadcast rebuilt forfeit tx",
+			},
+			{
+				name: "unrelated failure", broadcastErrs: []error{errors.New("connection refused")},
+				wantBroadcasts: 1, wantErr: "connection refused",
+			},
+			{
+				name: "rebuild fails", broadcastErrs: []error{rejection}, invalidVtxo: true,
+				wantBroadcasts: 1, wantErr: "failed to rebuild forfeit tx",
+			},
+			{
+				name: "signing fails", broadcastErrs: []error{rejection},
+				signerErr: errors.New("signer unavailable"), wantBroadcasts: 1, wantSigns: 1,
+				wantErr: "signer unavailable",
+			},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				f := newFraudForfeitFixture(t, 0, false)
+				f.wallet.broadcastErrs = tt.broadcastErrs
+				f.signer.err = tt.signerErr
+				if tt.invalidVtxo {
+					f.vtxo.Amount++
+				}
+
+				err := f.service.reactToFraud(t.Context(), f.vtxo, newKeyedMutex())
+				require.ErrorContains(t, err, tt.wantErr)
+				f.requireResult(t, tt.wantBroadcasts, tt.wantSigns)
+			})
+		}
+	})
 }
 
 type fraudForfeitFixture struct {
-	service    *service
-	wallet     *fraudForfeitWallet
-	signer     *fakeForfeitSigner
-	vtxo       domain.Vtxo
-	round      *domain.Round
-	packet     *psbt.Packet
-	userSigned string
+	service       *service
+	wallet        *fraudForfeitWallet
+	signer        *fraudForfeitSigner
+	vtxo          domain.Vtxo
+	round         *domain.Round
+	packet        *psbt.Packet
+	userSigned    string
+	signedForfeit string
 }
 
 // ponytail: use a conditional multisig here; the builder tests cover plain multisig.
-func newFraudForfeitFixture(t *testing.T, vtxoIndex int) fraudForfeitFixture {
+func newFraudForfeitFixture(t *testing.T, vtxoIndex int, tweaked bool) fraudForfeitFixture {
 	t.Helper()
 	userKey, err := btcec.NewPrivateKey()
 	require.NoError(t, err)
@@ -117,10 +157,17 @@ func newFraudForfeitFixture(t *testing.T, vtxoIndex int) fraudForfeitFixture {
 	require.NoError(t, err)
 	connectorKey, err := btcec.NewPrivateKey()
 	require.NoError(t, err)
+	arkadeScript := []byte{txscript.OP_TRUE}
+	forfeitKey := operatorKey
+	if tweaked {
+		forfeitKey = arkade.ComputeArkadeScriptPrivateKey(
+			operatorKey, arkade.ArkadeScriptHash(arkadeScript),
+		)
+	}
 
 	closure := &script.ConditionMultisigClosure{
 		MultisigClosure: script.MultisigClosure{PubKeys: []*btcec.PublicKey{
-			userKey.PubKey(), cosignerKey.PubKey(), operatorKey.PubKey(),
+			userKey.PubKey(), cosignerKey.PubKey(), forfeitKey.PubKey(),
 		}},
 		Condition: []byte{txscript.OP_DROP, txscript.OP_TRUE},
 	}
@@ -137,8 +184,13 @@ func newFraudForfeitFixture(t *testing.T, vtxoIndex int) fraudForfeitFixture {
 	require.NoError(t, err)
 	connectorScript, err := script.P2TRScript(txscript.ComputeTaprootKeyNoScript(connectorKey.PubKey()))
 	require.NoError(t, err)
+	commitmentTx := wire.NewMsgTx(2)
+	commitmentTx.AddTxIn(&wire.TxIn{PreviousOutPoint: wire.OutPoint{Hash: chainhash.Hash{1}}})
+	commitmentTx.AddTxOut(wire.NewTxOut(330, connectorScript))
+	var commitmentBuf bytes.Buffer
+	require.NoError(t, commitmentTx.Serialize(&commitmentBuf))
 	connector, err := psbt.New(
-		[]*wire.OutPoint{{Hash: chainhash.Hash{1}}}, []*wire.TxOut{wire.NewTxOut(330, connectorScript)},
+		[]*wire.OutPoint{{Hash: commitmentTx.TxHash()}}, []*wire.TxOut{wire.NewTxOut(330, connectorScript)},
 		3, 0, []uint32{wire.MaxTxInSequenceNum},
 	)
 	require.NoError(t, err)
@@ -170,26 +222,14 @@ func newFraudForfeitFixture(t *testing.T, vtxoIndex int) fraudForfeitFixture {
 	prevoutFetcher, err := txutils.GetPrevOutputFetcher(p)
 	require.NoError(t, err)
 	hashes := txscript.NewTxSigHashes(p.UnsignedTx, prevoutFetcher)
-	var userSigned string
-	var operatorSig *psbt.TaprootScriptSpendSig
-	for _, key := range []*btcec.PrivateKey{userKey, cosignerKey, operatorKey} {
-		if key == operatorKey {
-			userSigned, err = p.B64Encode()
-			require.NoError(t, err)
-		}
-		sig, err := txscript.RawTxInTapscriptSignature(
-			p.UnsignedTx, hashes, vtxoIndex, int64(vtxo.Amount), vtxoScript, leaf, txscript.SigHashDefault, key,
-		)
-		require.NoError(t, err)
-		leafHash := leaf.TapHash()
-		spend := &psbt.TaprootScriptSpendSig{
-			XOnlyPubKey: schnorr.SerializePubKey(key.PubKey()), LeafHash: leafHash[:], Signature: sig,
-		}
-		p.Inputs[vtxoIndex].TaprootScriptSpendSig = append(p.Inputs[vtxoIndex].TaprootScriptSpendSig, spend)
-		if key == operatorKey {
-			operatorSig = spend
-		}
+	for _, key := range []*btcec.PrivateKey{userKey, cosignerKey} {
+		require.NoError(t, txsigner.SignTapscriptInput(p, vtxoIndex, key, hashes))
 	}
+	userSigned, err := p.B64Encode()
+	require.NoError(t, err)
+	require.NoError(t, txsigner.SignTapscriptInput(p, vtxoIndex, forfeitKey, hashes))
+	sigs := p.Inputs[vtxoIndex].TaprootScriptSpendSig
+	operatorSig := sigs[len(sigs)-1]
 	connectorIndex := 1 - vtxoIndex
 	p.Inputs[connectorIndex].TaprootKeySpendSig, err = txscript.RawTxInTaprootSignature(
 		p.UnsignedTx, hashes, connectorIndex, 330, connectorScript, nil, txscript.SigHashDefault, connectorKey,
@@ -218,10 +258,51 @@ func newFraudForfeitFixture(t *testing.T, vtxoIndex int) fraudForfeitFixture {
 	require.True(t, domain.ForfeitTxReadyToBroadcast(p), "invalid tapscript signatures pass the presence check")
 
 	wallet := &fraudForfeitWallet{t: t, key: connectorKey, script: connectorScript}
-	signer := &fakeForfeitSigner{returnTx: signed}
+	signerSvc := signerapp.New([]*signerdomain.SignerKey{
+		signerdomain.NewSignerKey(currentKey, 0, true),
+		signerdomain.NewSignerKey(operatorKey, 0, false),
+	}, emulator.New(arkade.DefaultComputeLimits()))
+	t.Cleanup(signerSvc.Stop)
+	signer := &fraudForfeitSigner{handler: signerhandlers.NewSignerHandler(signerSvc)}
 	round := &domain.Round{
-		Connectors: tree.FlatTxTree{{Txid: connector.UnsignedTx.TxID(), Tx: connectorB64}},
-		ForfeitTxs: []domain.ForfeitTx{{Txid: p.UnsignedTx.TxID(), Tx: stored}},
+		CommitmentTx:   hex.EncodeToString(commitmentBuf.Bytes()),
+		CommitmentTxid: commitmentTx.TxID(),
+		Connectors:     tree.FlatTxTree{{Txid: connector.UnsignedTx.TxID(), Tx: connectorB64}},
+		ForfeitTxs:     []domain.ForfeitTx{{Txid: p.UnsignedTx.TxID(), Tx: stored}},
+	}
+	if tweaked {
+		message := intent.RegisterMessage{
+			BaseMessage: intent.BaseMessage{Type: intent.IntentMessageTypeRegister},
+			CosignersPublicKeys: []string{
+				hex.EncodeToString(userKey.PubKey().SerializeCompressed()),
+			},
+		}
+		encodedMessage, err := message.Encode()
+		require.NoError(t, err)
+		proof, err := intent.New(encodedMessage, []intent.Input{{
+			OutPoint: inputs[vtxoIndex], WitnessUtxo: prevouts[vtxoIndex],
+		}}, []*wire.TxOut{
+			wire.NewTxOut(int64(vtxo.Amount), vtxoScript), packetTxOut(t, 1, arkadeScript),
+		})
+		require.NoError(t, err)
+		for i := range proof.Inputs {
+			proof.Inputs[i].TaprootLeafScript = p.Inputs[vtxoIndex].TaprootLeafScript
+			require.NoError(t, txutils.SetArkPsbtField(
+				&proof.Packet, i, txutils.ConditionWitnessField, wire.TxWitness{[]byte("proof")},
+			))
+		}
+		encodedProof, err := proof.B64Encode()
+		require.NoError(t, err)
+		for _, key := range []*btcec.PrivateKey{userKey, cosignerKey, forfeitKey} {
+			encodedProof = signProof(t, encodedProof, key)
+		}
+		require.NoError(t, intent.Verify(encodedProof, encodedMessage, nil))
+		round.Intents = map[string]domain.Intent{
+			proof.UnsignedTx.TxID(): {
+				Id: proof.UnsignedTx.TxID(), Txid: proof.UnsignedTx.TxID(),
+				Proof: encodedProof, Message: encodedMessage, Inputs: []domain.Vtxo{vtxo},
+			},
+		}
 	}
 	wallet.On("GetTransaction", mock.Anything, connector.UnsignedTx.TxID()).Return("confirmed", nil)
 	rounds := &mockedRoundRepo{}
@@ -237,7 +318,81 @@ func newFraudForfeitFixture(t *testing.T, vtxoIndex int) fraudForfeitFixture {
 			DeprecatedSignerPubkeys: []ports.DeprecatedSignerPubkey{{PubKey: operatorKey.PubKey()}},
 		}}},
 	}
-	return fraudForfeitFixture{service: svc, wallet: wallet, signer: signer, vtxo: vtxo, round: round, packet: p, userSigned: userSigned}
+	return fraudForfeitFixture{
+		service: svc, wallet: wallet, signer: signer, vtxo: vtxo, round: round,
+		packet: p, userSigned: userSigned, signedForfeit: signed,
+	}
+}
+
+func (f fraudForfeitFixture) requireResult(t *testing.T, wantBroadcasts, wantSigns int) {
+	t.Helper()
+	require.Len(t, f.wallet.broadcasts, wantBroadcasts)
+	require.Equal(t, wantSigns, f.signer.calls)
+	require.Equal(t, 1, f.wallet.coinSelections, "retry must reuse the fee-paying child")
+	if wantSigns == 0 {
+		return
+	}
+	require.Equal(t, []string{f.userSigned}, f.signer.finalization.ForfeitTxs,
+		"keep users' signatures and spending proof; drop operator signatures and other metadata")
+	require.Empty(t, f.signer.finalization.CommitmentTx)
+	if f.signer.err != nil {
+		return
+	}
+
+	signed := decodeForfeitBroadcast(t, f.wallet.broadcasts[wantBroadcasts-1][0])
+	prevouts, err := txutils.GetPrevOutputFetcher(f.packet)
+	require.NoError(t, err)
+	hashes := txscript.NewTxSigHashes(signed, prevouts)
+	for i, in := range f.packet.Inputs {
+		engine, err := txscript.NewEngine(
+			in.WitnessUtxo.PkScript, signed, i, txscript.StandardVerifyFlags,
+			nil, hashes, in.WitnessUtxo.Value, prevouts,
+		)
+		require.NoError(t, err)
+		require.NoError(t, engine.Execute(), "signed forfeit must have valid witnesses")
+	}
+	if wantBroadcasts == 2 {
+		first := decodeForfeitBroadcast(t, f.wallet.broadcasts[0][0])
+		require.Equal(t, first.TxHash(), signed.TxHash())
+		require.NotEqual(t, first.WitnessHash(), signed.WitnessHash())
+		require.Equal(t, f.wallet.broadcasts[0][1], f.wallet.broadcasts[1][1])
+	}
+}
+
+// fraudForfeitSigner records requests and delegates signing to the real handler
+// in process, retaining error injection for the signer-unavailable case.
+type fraudForfeitSigner struct {
+	ports.SignerService
+	handler      signerv1.SignerServiceServer
+	err          error
+	calls        int
+	finalization ports.BatchFinalization
+}
+
+func (s *fraudForfeitSigner) SignBatchFinalization(
+	ctx context.Context, finalization ports.BatchFinalization,
+) (*ports.SignedBatchFinalization, error) {
+	s.calls++
+	s.finalization = finalization
+	if s.err != nil {
+		return nil, s.err
+	}
+	intents := make([]*signerv1.Intent, 0, len(finalization.Intents))
+	for _, intent := range finalization.Intents {
+		intents = append(intents, &signerv1.Intent{Proof: intent.Proof, Message: intent.Message})
+	}
+	signed, err := s.handler.SignBatchFinalization(ctx, &signerv1.SignBatchFinalizationRequest{
+		CommitmentTx: finalization.CommitmentTx,
+		ForfeitTxs:   finalization.ForfeitTxs,
+		Intents:      intents,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &ports.SignedBatchFinalization{
+		CommitmentTx: signed.GetSignedCommitmentTx(),
+		ForfeitTxs:   signed.GetSignedForfeitTxs(),
+	}, nil
 }
 
 type fraudForfeitWallet struct {
@@ -288,17 +443,25 @@ func (w *fraudForfeitWallet) SignTransaction(
 ) (string, error) {
 	p, err := psbt.NewFromRawBytes(strings.NewReader(tx), true)
 	require.NoError(w.t, err)
-	// The forfeit tx reaches the wallet with its connector input already signed.
+	if !extractRawTx {
+		p.Inputs[1].WitnessUtxo = wire.NewTxOut(100_000, w.script)
+	}
+	prevouts, err := txutils.GetPrevOutputFetcher(p)
+	require.NoError(w.t, err)
+	hashes := txscript.NewTxSigHashes(p.UnsignedTx, prevouts)
+	for i, in := range p.Inputs {
+		if !bytes.Equal(in.WitnessUtxo.PkScript, w.script) || len(in.TaprootKeySpendSig) > 0 {
+			continue
+		}
+		p.Inputs[i].TaprootKeySpendSig, err = txscript.RawTxInTaprootSignature(
+			p.UnsignedTx, hashes, i, in.WitnessUtxo.Value, in.WitnessUtxo.PkScript,
+			nil, txscript.SigHashDefault, w.key,
+		)
+		require.NoError(w.t, err)
+	}
 	if extractRawTx {
 		return txsigner.ExtractFinalizedTx(p)
 	}
-	p.Inputs[1].WitnessUtxo = wire.NewTxOut(100_000, w.script)
-	prevouts, err := txutils.GetPrevOutputFetcher(p)
-	require.NoError(w.t, err)
-	p.Inputs[1].TaprootKeySpendSig, err = txscript.RawTxInTaprootSignature(
-		p.UnsignedTx, txscript.NewTxSigHashes(p.UnsignedTx, prevouts), 1, 100_000, w.script, nil, txscript.SigHashDefault, w.key,
-	)
-	require.NoError(w.t, err)
 	return p.B64Encode()
 }
 

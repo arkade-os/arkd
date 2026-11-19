@@ -4,120 +4,8 @@
     "title": "",
     "version": "version not set"
   },
-  "paths": {
-    "/v1/pubkey": {
-      "get": {
-        "tags": [
-          "SignerService"
-        ],
-        "operationId": "SignerService_GetPubkey",
-        "responses": {
-          "200": {
-            "description": "a successful response.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/GetPubkeyResponse"
-                }
-              }
-            }
-          },
-          "default": {
-            "description": "An unexpected error response.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Status"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/v1/sign-transaction": {
-      "post": {
-        "tags": [
-          "SignerService"
-        ],
-        "operationId": "SignerService_SignTransaction",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/SignTransactionRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "a successful response.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SignTransactionResponse"
-                }
-              }
-            }
-          },
-          "default": {
-            "description": "An unexpected error response.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Status"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/v1/status": {
-      "get": {
-        "tags": [
-          "SignerService"
-        ],
-        "operationId": "SignerService_GetStatus",
-        "responses": {
-          "200": {
-            "description": "a successful response.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/GetStatusResponse"
-                }
-              }
-            }
-          },
-          "default": {
-            "description": "An unexpected error response.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Status"
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-  },
   "components": {
     "schemas": {
-      "Any": {
-        "type": "object",
-        "description": "Any contains an arbitrary schema along with a URL to help identify the type of the schema.",
-        "properties": {
-          "@type": {
-            "type": "string",
-            "description": "A URL/resource name that uniquely identifies the type of the schema."
-          }
-        }
-      },
       "DeprecatedSigner": {
         "title": "DeprecatedSigner",
         "type": "object",
@@ -164,24 +52,126 @@
           }
         }
       },
-      "SignTransactionRequest": {
-        "title": "SignTransactionRequest",
+      "Intent": {
+        "title": "Intent",
         "type": "object",
         "properties": {
-          "inputIndexes": {
-            "type": "array",
-            "items": {
-              "type": "integer",
-              "format": "int32"
-            }
+          "message": {
+            "type": "string"
           },
-          "partialTx": {
+          "proof": {
             "type": "string"
           }
         }
       },
-      "SignTransactionResponse": {
-        "title": "SignTransactionResponse",
+      "SignBatchFinalizationRequest": {
+        "title": "SignBatchFinalizationRequest",
+        "type": "object",
+        "description": "intents are those of the batch carrying an emulator packet, they approve\nthe forfeit and commitment inputs the signer signs tweaked.",
+        "properties": {
+          "commitmentTx": {
+            "type": "string"
+          },
+          "forfeitTxs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "intents": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Intent"
+            }
+          }
+        }
+      },
+      "SignBatchFinalizationResponse": {
+        "title": "SignBatchFinalizationResponse",
+        "type": "object",
+        "properties": {
+          "signedCommitmentTx": {
+            "type": "string"
+          },
+          "signedForfeitTxs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "SignIntentRequest": {
+        "title": "SignIntentRequest",
+        "type": "object",
+        "properties": {
+          "intent": {
+            "$ref": "#/components/schemas/Intent"
+          },
+          "vtxos": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Vtxo"
+            }
+          }
+        }
+      },
+      "SignIntentResponse": {
+        "title": "SignIntentResponse",
+        "type": "object",
+        "properties": {
+          "signedProof": {
+            "type": "string"
+          }
+        }
+      },
+      "SignOffchainTxRequest": {
+        "title": "SignOffchainTxRequest",
+        "type": "object",
+        "properties": {
+          "arkTx": {
+            "type": "string"
+          },
+          "checkpointTxs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "vtxos": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Vtxo"
+            }
+          }
+        }
+      },
+      "SignOffchainTxResponse": {
+        "title": "SignOffchainTxResponse",
+        "type": "object",
+        "properties": {
+          "signedArkTx": {
+            "type": "string"
+          },
+          "signedCheckpointTxs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "SignOnchainTxRequest": {
+        "title": "SignOnchainTxRequest",
+        "type": "object",
+        "properties": {
+          "tx": {
+            "type": "string"
+          }
+        }
+      },
+      "SignOnchainTxResponse": {
+        "title": "SignOnchainTxResponse",
         "type": "object",
         "properties": {
           "signedTx": {
@@ -189,30 +179,24 @@
           }
         }
       },
-      "Status": {
-        "title": "Status",
+      "Vtxo": {
+        "title": "Vtxo",
         "type": "object",
+        "description": "Vtxo identifies a spent vtxo and its expiry, read by OP_PUSHEXPIRY.",
         "properties": {
-          "code": {
+          "expiresAt": {
             "type": "integer",
-            "format": "int32"
+            "format": "int64"
           },
-          "details": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/Any"
-            }
-          },
-          "message": {
+          "txid": {
             "type": "string"
+          },
+          "vout": {
+            "type": "integer",
+            "format": "uint32"
           }
         }
       }
     }
-  },
-  "tags": [
-    {
-      "name": "SignerService"
-    }
-  ]
+  }
 }
