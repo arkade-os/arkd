@@ -13,10 +13,21 @@
       pkgs = import nixpkgs { inherit system; };
       lib = pkgs.lib;
 
+      go = pkgs.go_1_27.overrideAttrs (
+        finalAttrs: _: {
+          version = "1.27.4";
+          src = pkgs.fetchurl {
+            url = "https://go.dev/dl/go${finalAttrs.version}.src.tar.gz";
+            hash = "sha256-c8+4VxrsDAEXdofbhxY9Rqog6XeWcncokaoXZU2aYJk=";
+          };
+        }
+      );
+      buildGoModule = pkgs.buildGoModule.override { inherit go; };
+
       # Version here needs to be bumped to match arkd prior to a new EIF tag and deployment.
       version = "0.9.27-rc.5";
 
-      arkd-signer = pkgs.buildGoModule {
+      arkd-signer = buildGoModule {
         pname = "arkd-signer";
         inherit version;
 

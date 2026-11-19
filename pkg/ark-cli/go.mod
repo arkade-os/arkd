@@ -1,6 +1,6 @@
 module github.com/arkade-os/pkg/ark-cli
 
-go 1.27.3
+go 1.27.4
 
 replace github.com/arkade-os/arkd/pkg/ark-lib => ../ark-lib
 

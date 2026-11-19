@@ -1,6 +1,6 @@
 module github.com/arkade-os/arkd/pkg/kvdb
 
-go 1.27.3
+go 1.27.4
 
 require (
 	github.com/btcsuite/btcwallet/walletdb v1.6.0
