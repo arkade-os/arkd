@@ -11,6 +11,9 @@ on:
       - .github/workflows/eif.yaml
       - cmd/arkd-signer/**
       - pkg/arkd-signer/**
+      - pkg/ark-lib/**
+      - pkg/errors/**
+      - api-spec/**
 
 concurrency:
   group: eif-${{ github.ref }}

@@ -3,7 +3,7 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/d5cc6833999746cffdfe0598f7bc801a57b887a9";
-    enclave.url = "github:ArkLabsHQ/enclave/04c2caa9a9a01693f8210ef63f3146c8a8b8e62e";
+    enclave.url = "github:ArkLabsHQ/enclave/04c2caa9a9a01693f8210ef63f3146c8a8b8e62e"; # v0.1.0
   };
 
   outputs =
@@ -25,7 +25,7 @@
       buildGoModule = pkgs.buildGoModule.override { inherit go; };
 
       # Version here needs to be bumped to match arkd prior to a new EIF tag and deployment.
-      version = "0.9.27-rc.5";
+      version = "0.9.27-rc.6";
 
       arkd-signer = buildGoModule {
         pname = "arkd-signer";
@@ -49,6 +49,11 @@
         subPackages = [ "cmd/arkd-signer" ];
 
         proxyVendor = true;
+
+        # This value needs to be updated whenever dependencies change for reproducibility. To do so,
+        # set the value temporarily, on a local environment, to `lib.fakeHash` and run:
+        # `nix build .#arkd-signer`. Then copy the output hash after "got:" to the `vendorHash` value
+        # below.
         vendorHash = "sha256-ciUG2hzCna37O6jKsFM/4nEomg9SGX+0jMrCNJYornc=";
 
         env.CGO_ENABLED = "0";
@@ -67,12 +72,19 @@
       eif-mutinynet = enclave.lib.buildEif {
         inherit pkgs;
         app = arkd-signer;
-        overrideAllowlist = [ ];
+        overrideAllowlist = [
+          "ARKD_SIGNER_LOG_LEVEL"
+          "ARKD_SIGNER_EMULATOR_COMPUTE_LIMITS"
+        ];
         env = {
           ENCLAVE_NAMESPACE = "ark/mutinynet";
           ENCLAVE_APP_NAME = "arkd-signer";
-          ENCLAVE_PREVIOUS_PCR0 = "genesis";
+          # HISTORY
+          # =======
+          # 2026-11-17: 747719b v0.9.27-rc.5 (genesis)
+          ENCLAVE_PREVIOUS_PCR0 = "747719b900ecdd9a947580ff748c75236bb5f5e7accbd7a4998986142cacfea4d620aa35fceafb824a4a466f627494df";
           ENCLAVE_DEV = "false";
+          ENCLAVE_METRICS = "true";
           ENCLAVE_MIGRATION_COOLDOWN = "30m";
           ENCLAVE_VERIFY_CLOCK_SOURCE = "true";
           ENCLAVE_AWS_REGION = "eu-central-1";
@@ -95,7 +107,12 @@
               name = "deprecated-signer-keys";
               env_var = "ARKD_SIGNER_DEPRECATED_KEYS";
               type = "publicKey";
-              value = [ "03fa73c6e4876ffb2dfc961d763cca9abc73d4b88efcb8f5e7ff92dc55e9aa553d" ];
+              value = [
+                # 2026-06-15, v0.9.9: Deprecated arkd key
+                "03fa73c6e4876ffb2dfc961d763cca9abc73d4b88efcb8f5e7ff92dc55e9aa553d"
+                # 2026-11-19, v0.9.27-rc.6: Standalone emulator key
+                "03f823b9b2febc81f4af967e77aed2f541cbd3397c6d8f5a72e32eb7b471af889a"
+              ];
             }
           ];
           ARKD_SIGNER_PORT = "6061";
