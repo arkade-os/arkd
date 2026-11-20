@@ -25,7 +25,7 @@
       buildGoModule = pkgs.buildGoModule.override { inherit go; };
 
       # Version here needs to be bumped to match arkd prior to a new EIF tag and deployment.
-      version = "0.9.27-rc.6";
+      version = "0.9.27-rc.7";
 
       arkd-signer = buildGoModule {
         pname = "arkd-signer";
@@ -110,8 +110,6 @@
               value = [
                 # 2026-06-15, v0.9.9: Deprecated arkd key
                 "03fa73c6e4876ffb2dfc961d763cca9abc73d4b88efcb8f5e7ff92dc55e9aa553d"
-                # 2026-11-19, v0.9.27-rc.6: Standalone emulator key
-                "03f823b9b2febc81f4af967e77aed2f541cbd3397c6d8f5a72e32eb7b471af889a"
               ];
             }
           ];
