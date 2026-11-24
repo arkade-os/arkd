@@ -27,22 +27,36 @@ jobs:
     if: github.repository == 'ArkLabsHQ/arkd'
     uses: ArkLabsHQ/enclave/.github/workflows/eif-build.yml@04c2caa9a9a01693f8210ef63f3146c8a8b8e62e
     with:
-      environments: '["mutinynet"]'
+      environments: '["mutinynet", "staging", "prod"]'
       app_name: arkd-signer
       version_flake_attr: arkd-signer
       upload_images: ${{ startsWith(github.ref, 'refs/tags/v') }}
 
   publish:
+    name: publish
     needs: build
     if: github.repository == 'ArkLabsHQ/arkd' && startsWith(github.ref, 'refs/tags/v')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - environment: mutinynet
+            bucket: ark-mutinynet-esigner-enclave-images
+            role_arn_secret: AWS_EIF_PUBLISH_ROLE_ARN_MUTINYNET
+          - environment: staging
+            bucket: ark-staging-arkd-signer-enclave-images
+            role_arn_secret: AWS_EIF_PUBLISH_ROLE_ARN_STAGING
+          - environment: prod
+            bucket: ark-prod-arkd-signer-enclave-images
+            role_arn_secret: AWS_EIF_PUBLISH_ROLE_ARN_PROD
     permissions:
       id-token: write
       contents: read
     uses: ArkLabsHQ/enclave/.github/workflows/eif-publish.yml@04c2caa9a9a01693f8210ef63f3146c8a8b8e62e
     with:
-      environment: mutinynet
+      environment: ${{ matrix.environment }}
       app_name: arkd-signer
-      bucket: ark-mutinynet-esigner-enclave-images
+      bucket: ${{ matrix.bucket }}
       region: eu-central-1
     secrets:
-      role_arn: ${{ secrets.AWS_EIF_PUBLISH_ROLE_ARN_MUTINYNET }}
+      role_arn: ${{ secrets[matrix.role_arn_secret] }}

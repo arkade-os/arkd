@@ -25,7 +25,7 @@
       buildGoModule = pkgs.buildGoModule.override { inherit go; };
 
       # Version here needs to be bumped to match arkd prior to a new EIF tag and deployment.
-      version = "0.9.27-rc.7";
+      version = "0.9.27";
 
       arkd-signer = buildGoModule {
         pname = "arkd-signer";
@@ -69,6 +69,106 @@
         meta.mainProgram = "arkd-signer";
       };
 
+      #
+      # EIF Configurations
+      #
+
+      eif-prod = enclave.lib.buildEif {
+        inherit pkgs;
+        app = arkd-signer;
+        overrideAllowlist = [
+          "ARKD_SIGNER_LOG_LEVEL"
+          "ARKD_SIGNER_EMULATOR_COMPUTE_LIMITS"
+        ];
+        env = {
+          ENCLAVE_NAMESPACE = "ark/prod";
+          ENCLAVE_APP_NAME = "arkd-signer";
+          # HISTORY
+          # =======
+          ENCLAVE_PREVIOUS_PCR0 = "genesis";
+          ENCLAVE_DEV = "false";
+          ENCLAVE_METRICS = "true";
+          ENCLAVE_MIGRATION_COOLDOWN = "30m";
+          ENCLAVE_VERIFY_CLOCK_SOURCE = "true";
+          ENCLAVE_AWS_REGION = "eu-central-1";
+          ENCLAVE_UPSTREAM = "h2c";
+          ENCLAVE_APP_PORT = "6061";
+          ENCLAVE_FQDN = "signer.enclave.arkade.sh";
+          ENCLAVE_USE_ACME = "true";
+          ENCLAVE_ACME_DIRECTORY = "https://acme-v02.api.letsencrypt.org/directory";
+          ENCLAVE_ACME_EMAIL = "ops@arklabs.xyz";
+          ENCLAVE_OTEL_ENDPOINT_ENV = "ARKD_SIGNER_OTEL_COLLECTOR_ENDPOINT";
+          ENCLAVE_OTEL_TOKEN_ENV = "ARKD_SIGNER_OTEL_TOKEN";
+          ENCLAVE_INHERIT_SECRETS_CONFIG = builtins.toJSON [
+            {
+              name = "signer-key";
+              env_var = "ARKD_SIGNER_SECRET_KEY";
+              type = "publicKey";
+              value = [ "038202bebddeb1f7442803897a85eaf3ce9254d07df0172fc3725ab5f0d097779c" ];
+            }
+            {
+              name = "deprecated-signer-keys";
+              env_var = "ARKD_SIGNER_DEPRECATED_KEYS";
+              type = "publicKey";
+              value = [
+                # 2026-07-04, v0.9.9: Deprecated arkd key
+                "022b74c2011af089c849383ee527c72325de52df6a788428b68d49e9174053aaba"
+              ];
+            }
+          ];
+          ARKD_SIGNER_PORT = "6061";
+          ARKD_SIGNER_LOG_LEVEL = "5";
+        };
+      };
+
+      eif-staging = enclave.lib.buildEif {
+        inherit pkgs;
+        app = arkd-signer;
+        overrideAllowlist = [
+          "ARKD_SIGNER_LOG_LEVEL"
+          "ARKD_SIGNER_EMULATOR_COMPUTE_LIMITS"
+        ];
+        env = {
+          ENCLAVE_NAMESPACE = "ark/staging";
+          ENCLAVE_APP_NAME = "arkd-signer";
+          # HISTORY
+          # =======
+          ENCLAVE_PREVIOUS_PCR0 = "genesis";
+          ENCLAVE_DEV = "false";
+          ENCLAVE_METRICS = "true";
+          ENCLAVE_MIGRATION_COOLDOWN = "30m";
+          ENCLAVE_VERIFY_CLOCK_SOURCE = "true";
+          ENCLAVE_AWS_REGION = "eu-central-1";
+          ENCLAVE_UPSTREAM = "h2c";
+          ENCLAVE_APP_PORT = "6061";
+          ENCLAVE_FQDN = "signer.enclave.btcstaging.arkade.sh";
+          ENCLAVE_USE_ACME = "true";
+          ENCLAVE_ACME_DIRECTORY = "https://acme-v02.api.letsencrypt.org/directory";
+          ENCLAVE_ACME_EMAIL = "ops@arklabs.xyz";
+          ENCLAVE_OTEL_ENDPOINT_ENV = "ARKD_SIGNER_OTEL_COLLECTOR_ENDPOINT";
+          ENCLAVE_OTEL_TOKEN_ENV = "ARKD_SIGNER_OTEL_TOKEN";
+          ENCLAVE_INHERIT_SECRETS_CONFIG = builtins.toJSON [
+            {
+              name = "signer-key";
+              env_var = "ARKD_SIGNER_SECRET_KEY";
+              type = "publicKey";
+              value = [ "02cd3ac7b0df4b985c00cab131e4595d570971211024974b2f0391240c8e216be6" ];
+            }
+            {
+              name = "deprecated-signer-keys";
+              env_var = "ARKD_SIGNER_DEPRECATED_KEYS";
+              type = "publicKey";
+              value = [
+                # 2026-06-17, v0.9.9: Deprecated arkd key
+                "03fa73c6e4876ffb2dfc961d763cca9abc73d4b88efcb8f5e7ff92dc55e9aa553d"
+              ];
+            }
+          ];
+          ARKD_SIGNER_PORT = "6061";
+          ARKD_SIGNER_LOG_LEVEL = "5";
+        };
+      };
+
       eif-mutinynet = enclave.lib.buildEif {
         inherit pkgs;
         app = arkd-signer;
@@ -82,7 +182,8 @@
           # HISTORY
           # =======
           # 2026-11-17: 747719b v0.9.27-rc.5 (genesis)
-          ENCLAVE_PREVIOUS_PCR0 = "747719b900ecdd9a947580ff748c75236bb5f5e7accbd7a4998986142cacfea4d620aa35fceafb824a4a466f627494df";
+          # 2026-11-23: 25b9f6a v0.9.27-rc.7
+          ENCLAVE_PREVIOUS_PCR0 = "25b9f6a36e50642941688e79da71da3481c3c02a792dd2eb60ca347d54345c6cdfeca6a315bfe007c6215b3336530408";
           ENCLAVE_DEV = "false";
           ENCLAVE_METRICS = "true";
           ENCLAVE_MIGRATION_COOLDOWN = "30m";
@@ -120,7 +221,7 @@
     in
     {
       packages.${system} = {
-        inherit arkd-signer eif-mutinynet;
+        inherit arkd-signer eif-mutinynet eif-staging eif-prod;
         default = arkd-signer;
       };
     };
