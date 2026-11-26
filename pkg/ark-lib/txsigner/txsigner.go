@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"fmt"
+	"slices"
 
 	"github.com/arkade-os/arkd/pkg/ark-lib/script"
 	"github.com/btcsuite/btcd/btcec/v2"
@@ -14,6 +15,8 @@ import (
 	"github.com/btcsuite/btcd/txscript/v2"
 )
 
+// SignTapscriptInput signs the first taproot leaf of the input with signingKey, replacing the
+// signature the input already carries for that key and leaf, if any.
 func SignTapscriptInput(
 	ptx *psbt.Packet, inputIndex int, signingKey *btcec.PrivateKey,
 	sigHashes *txscript.TxSigHashes,
@@ -43,15 +46,12 @@ func SignTapscriptInput(
 	}
 
 	leafHash := tapLeaf.TapHash()
-	ptx.Inputs[inputIndex].TaprootScriptSpendSig = append(
-		ptx.Inputs[inputIndex].TaprootScriptSpendSig,
-		&psbt.TaprootScriptSpendSig{
-			Signature:   signature[:64],
-			XOnlyPubKey: schnorr.SerializePubKey(signingKey.PubKey()),
-			LeafHash:    leafHash[:],
-			SigHash:     in.SighashType,
-		},
-	)
+	setTapscriptSpendSig(&ptx.Inputs[inputIndex], &psbt.TaprootScriptSpendSig{
+		Signature:   signature[:64],
+		XOnlyPubKey: schnorr.SerializePubKey(signingKey.PubKey()),
+		LeafHash:    leafHash[:],
+		SigHash:     in.SighashType,
+	})
 	return nil
 }
 
@@ -83,4 +83,17 @@ func ExtractFinalizedTx(ptx *psbt.Packet) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(buf.Bytes()), nil
+}
+
+func setTapscriptSpendSig(in *psbt.PInput, spendSig *psbt.TaprootScriptSpendSig) {
+	sameKeyAndLeaf := func(sig *psbt.TaprootScriptSpendSig) bool {
+		return sig != nil && bytes.Equal(sig.XOnlyPubKey, spendSig.XOnlyPubKey) &&
+			bytes.Equal(sig.LeafHash, spendSig.LeafHash)
+	}
+	signed := slices.IndexFunc(in.TaprootScriptSpendSig, sameKeyAndLeaf)
+	if signed >= 0 {
+		in.TaprootScriptSpendSig[signed] = spendSig
+		return
+	}
+	in.TaprootScriptSpendSig = append(in.TaprootScriptSpendSig, spendSig)
 }

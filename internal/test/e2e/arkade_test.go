@@ -364,12 +364,10 @@ func TestExternalEmulator(t *testing.T) {
 	t.Run("emulator key unknown to signer", func(t *testing.T) {
 		emulatorKey, err := btcec.NewPrivateKey()
 		require.NoError(t, err)
-		spendWithExternalEmulator(t, emulatorKey, true, "")
+		spendPresignedVtxo(t, emulatorKey, true, true, nil)
 	})
 
-	// arkd's signer emulates the script again and adds a second signature for the key the
-	// emulator already signed. Not supported yet: the spend is refused.
-	t.Run("emulator key deprecated by signer", func(t *testing.T) {
+	t.Run("emulator key known as deprecated to signer", func(t *testing.T) {
 		t.Cleanup(func() {
 			require.NoError(t, recreateArkdSigner(oldSignerKey, ""))
 		})
@@ -381,8 +379,24 @@ func TestExternalEmulator(t *testing.T) {
 
 		buf, err := hex.DecodeString(oldSignerKey)
 		require.NoError(t, err)
-		emulatorKey, _ := btcec.PrivKeyFromBytes(buf)
-		spendWithExternalEmulator(t, emulatorKey, false, "duplicate key")
+		deprecatedKey, _ := btcec.PrivKeyFromBytes(buf)
+		buf, err = hex.DecodeString(newSignerKey)
+		require.NoError(t, err)
+		signerKey, _ := btcec.PrivKeyFromBytes(buf)
+
+		for _, tt := range []struct {
+			name            string
+			tweakedKeySigns bool
+			signerKey       *btcec.PrivateKey
+		}{
+			{name: "tweaked key signature already present", tweakedKeySigns: true},
+			{name: "signer key signature already present", signerKey: signerKey},
+			{name: "both signatures already present", tweakedKeySigns: true, signerKey: signerKey},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				spendPresignedVtxo(t, deprecatedKey, false, tt.tweakedKeySigns, tt.signerKey)
+			})
+		}
 	})
 }
 
@@ -710,8 +724,9 @@ func (h *arkadeBatchHandler) OnBatchFinalization(
 	return []string{signed}, h.client.SubmitSignedForfeitTxs(ctx, []string{signed}, "")
 }
 
-func spendWithExternalEmulator(
-	t *testing.T, emulatorKey *btcec.PrivateKey, arkdRejects bool, expectedErr string,
+func spendPresignedVtxo(
+	t *testing.T, baseKey *btcec.PrivateKey, unsignedRejected, tweakedKeySigns bool,
+	signerKey *btcec.PrivateKey,
 ) {
 	t.Helper()
 	ctx := t.Context()
@@ -730,8 +745,8 @@ func spendWithExternalEmulator(
 
 	arkadeScript := payToScript(t, alicePkScript)
 	scriptHash := arkade.ArkadeScriptHash(arkadeScript)
-	emulator, arkadeKey, err := setupIdentityWithKey(
-		t, arkade.ComputeArkadeScriptPrivateKey(emulatorKey, scriptHash),
+	tweakedSigner, arkadeKey, err := setupIdentityWithKey(
+		t, arkade.ComputeArkadeScriptPrivateKey(baseKey, scriptHash),
 	)
 	require.NoError(t, err)
 	vtxo := fundArkadeVtxo(t, alice, script.TapscriptsVtxoScript{Closures: []script.Closure{
@@ -741,22 +756,30 @@ func spendWithExternalEmulator(
 	arkTx, checkpoints := vtxo.arkTx(
 		t, serverParams, &wire.TxOut{Value: amount, PkScript: alicePkScript},
 	)
-	if arkdRejects {
+	if unsignedRejected {
 		_, _, _, err = aliceClient.SubmitTx(ctx, arkTx, checkpoints)
 		require.Error(t, err)
 	}
 
-	signedArkTx, err := emulator.SignTransaction(ctx, arkTx, nil)
-	require.NoError(t, err)
-	for i, checkpoint := range checkpoints {
-		checkpoints[i], err = emulator.SignTransaction(ctx, checkpoint, nil)
+	signers := make([]clientlib.Identity, 0, 2)
+	if tweakedKeySigns {
+		signers = append(signers, tweakedSigner)
+	}
+	if signerKey != nil {
+		require.True(t, signerKey.PubKey().IsEqual(serverParams.SignerPubKey))
+		signer, _, err := setupIdentityWithKey(t, signerKey)
 		require.NoError(t, err)
+		signers = append(signers, signer)
 	}
-	txid, _, _, err := aliceClient.SubmitTx(ctx, signedArkTx, checkpoints)
-	if expectedErr != "" {
-		require.ErrorContains(t, err, expectedErr)
-		return
+	for _, signer := range signers {
+		arkTx, err = signer.SignTransaction(ctx, arkTx, nil)
+		require.NoError(t, err)
+		for i, checkpoint := range checkpoints {
+			checkpoints[i], err = signer.SignTransaction(ctx, checkpoint, nil)
+			require.NoError(t, err)
+		}
 	}
+	txid, _, _, err := aliceClient.SubmitTx(ctx, arkTx, checkpoints)
 	require.NoError(t, err)
 
 	waitForVtxosInIndexer(t, alice, clientlib.Vtxo{Outpoint: clientlib.Outpoint{Txid: txid}})

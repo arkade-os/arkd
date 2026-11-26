@@ -1,6 +1,7 @@
 package txsigner_test
 
 import (
+	"bytes"
 	"testing"
 
 	arkscript "github.com/arkade-os/arkd/pkg/ark-lib/script"
@@ -34,6 +35,56 @@ func TestTxSigner(t *testing.T) {
 			spend := ptx.Inputs[0].TaprootScriptSpendSig[0]
 			require.Len(t, spend.Signature, 64)
 			require.Equal(t, xonly, spend.XOnlyPubKey)
+		})
+
+		t.Run("replaces the spend sig already present for the key", func(t *testing.T) {
+			priv, err := btcec.NewPrivateKey()
+			require.NoError(t, err)
+			other, err := btcec.NewPrivateKey()
+			require.NoError(t, err)
+
+			for _, tt := range []struct {
+				name      string
+				tamper    func(sig *psbt.TaprootScriptSpendSig)
+				otherSigs int
+			}{
+				{name: "signed twice", tamper: func(*psbt.TaprootScriptSpendSig) {}},
+				{
+					name: "invalid signature",
+					tamper: func(sig *psbt.TaprootScriptSpendSig) {
+						sig.Signature = bytes.Repeat([]byte{0x01}, 64)
+						sig.SigHash = txscript.SigHashAll
+					},
+				},
+				{
+					name:      "next to another key",
+					tamper:    func(*psbt.TaprootScriptSpendSig) {},
+					otherSigs: 1,
+				},
+			} {
+				t.Run(tt.name, func(t *testing.T) {
+					ptx := forfeitLikePsbt(t, priv, chainhash.Hash{0x06})
+					fetcher, err := txutils.GetPrevOutputFetcher(ptx)
+					require.NoError(t, err)
+					sigHashes := txscript.NewTxSigHashes(ptx.UnsignedTx, fetcher)
+
+					require.NoError(t, txsigner.SignTapscriptInput(ptx, 0, priv, sigHashes))
+					expected := *ptx.Inputs[0].TaprootScriptSpendSig[0]
+					tt.tamper(ptx.Inputs[0].TaprootScriptSpendSig[0])
+					if tt.otherSigs > 0 {
+						require.NoError(
+							t, txsigner.SignTapscriptInput(ptx, 0, other, sigHashes),
+						)
+					}
+
+					require.NoError(t, txsigner.SignTapscriptInput(ptx, 0, priv, sigHashes))
+
+					require.Len(t, ptx.Inputs[0].TaprootScriptSpendSig, 1+tt.otherSigs)
+					require.Equal(t, expected, *ptx.Inputs[0].TaprootScriptSpendSig[0])
+					_, err = ptx.B64Encode()
+					require.NoError(t, err)
+				})
+			}
 		})
 
 		t.Run("rejects an input without a leaf script", func(t *testing.T) {
