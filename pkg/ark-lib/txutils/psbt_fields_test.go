@@ -208,3 +208,77 @@ func TestPsbtCustomUnknownFields(t *testing.T) {
 		}
 	})
 }
+
+func TestSetArkPsbtField(t *testing.T) {
+	witness := wire.TxWitness{{0x01, 0x02}}
+	otherWitness := wire.TxWitness{{0x03, 0x04}}
+
+	t.Run("valid", func(t *testing.T) {
+		fixtures := []struct {
+			name     string
+			sets     []wire.TxWitness
+			expected wire.TxWitness
+		}{
+			{name: "new field", sets: []wire.TxWitness{witness}, expected: witness},
+			{
+				name:     "same field again",
+				sets:     []wire.TxWitness{witness, witness},
+				expected: witness,
+			},
+			{
+				name:     "other value for the field",
+				sets:     []wire.TxWitness{witness, otherWitness},
+				expected: otherWitness,
+			},
+		}
+		for _, f := range fixtures {
+			t.Run(f.name, func(t *testing.T) {
+				ptx := newSingleInputPsbt(t)
+				for _, value := range f.sets {
+					err := txutils.SetArkPsbtField(ptx, 0, txutils.ConditionWitnessField, value)
+					require.NoError(t, err)
+				}
+
+				encoded, err := ptx.B64Encode()
+				require.NoError(t, err)
+				parsed, err := psbt.NewFromRawBytes(strings.NewReader(encoded), true)
+				require.NoError(t, err)
+				fields, err := txutils.GetArkPsbtFields(parsed, 0, txutils.ConditionWitnessField)
+				require.NoError(t, err)
+				require.Equal(t, []wire.TxWitness{f.expected}, fields)
+			})
+		}
+
+		t.Run("fields under other keys", func(t *testing.T) {
+			ptx := newSingleInputPsbt(t)
+			for index := range 2 {
+				key, err := btcec.NewPrivateKey()
+				require.NoError(t, err)
+				err = txutils.SetArkPsbtField(
+					ptx, 0, txutils.CosignerPublicKeyField,
+					txutils.IndexedCosignerPublicKey{Index: index, PublicKey: key.PubKey()},
+				)
+				require.NoError(t, err)
+			}
+			for _, value := range []wire.TxWitness{witness, otherWitness} {
+				err := txutils.SetArkPsbtField(ptx, 0, txutils.ConditionWitnessField, value)
+				require.NoError(t, err)
+			}
+
+			cosigners, err := txutils.GetArkPsbtFields(ptx, 0, txutils.CosignerPublicKeyField)
+			require.NoError(t, err)
+			require.Len(t, cosigners, 2)
+			witnesses, err := txutils.GetArkPsbtFields(ptx, 0, txutils.ConditionWitnessField)
+			require.NoError(t, err)
+			require.Equal(t, []wire.TxWitness{otherWitness}, witnesses)
+			require.Len(t, ptx.Inputs[0].Unknowns, 3)
+		})
+	})
+
+	t.Run("invalid", func(t *testing.T) {
+		err := txutils.SetArkPsbtField(
+			newSingleInputPsbt(t), 1, txutils.ConditionWitnessField, witness,
+		)
+		require.ErrorContains(t, err, "input index out of bounds")
+	})
+}

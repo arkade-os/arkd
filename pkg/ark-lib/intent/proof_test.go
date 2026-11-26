@@ -202,7 +202,9 @@ func TestVerifyIntent(t *testing.T) {
 				require.NoError(t, err)
 
 				setNotePreimage(t, p, 1, s.preimage)
-				setNotePreimage(t, p, 1, wrong)
+				duplicate, err := txutils.ConditionWitnessField.Encode(wire.TxWitness{wrong})
+				require.NoError(t, err)
+				p.Packet.Inputs[1].Unknowns = append(p.Packet.Inputs[1].Unknowns, duplicate)
 
 				err = intent.Verify(serializeProof(t, p), noteProofMessage, nil)
 				require.ErrorContains(t, err, "expected at most one")

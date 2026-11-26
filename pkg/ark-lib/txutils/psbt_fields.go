@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"slices"
 
 	arklib "github.com/arkade-os/arkd/pkg/ark-lib"
 	"github.com/btcsuite/btcd/btcec/v2"
@@ -49,7 +50,8 @@ type ArkPsbtFieldCoder[T any] interface {
 	Decode(*psbt.Unknown) (*T, error) // nil means not found
 }
 
-// SetArkPsbtField sets an ark psbt field on the given psbt at the given input index
+// SetArkPsbtField sets an ark psbt field on the given psbt at the given input index,
+// replacing any field the input already has under the same key.
 func SetArkPsbtField[T any](ptx *psbt.Packet, inputIndex int, coder ArkPsbtFieldCoder[T], value T) error {
 	if len(ptx.Inputs) <= inputIndex {
 		return fmt.Errorf("input index out of bounds %d, len(inputs)=%d", inputIndex, len(ptx.Inputs))
@@ -59,7 +61,11 @@ func SetArkPsbtField[T any](ptx *psbt.Packet, inputIndex int, coder ArkPsbtField
 	if err != nil {
 		return err
 	}
-	ptx.Inputs[inputIndex].Unknowns = append(ptx.Inputs[inputIndex].Unknowns, arkField)
+	input := &ptx.Inputs[inputIndex]
+	input.Unknowns = slices.DeleteFunc(input.Unknowns, func(unknown *psbt.Unknown) bool {
+		return bytes.Equal(unknown.Key, arkField.Key)
+	})
+	input.Unknowns = append(input.Unknowns, arkField)
 	return nil
 }
 
