@@ -1,8 +1,11 @@
 package signerclient
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"fmt"
 	"net"
@@ -30,34 +33,8 @@ type signerClient struct {
 	conn   *grpc.ClientConn
 }
 
-func New(addr, otelCollectorEndpoint string) (ports.SignerService, error) {
-	endpoint, err := parseAddress(addr)
-	if err != nil {
-		return nil, err
-	}
-	creds := insecure.NewCredentials()
-	if endpoint.Scheme == "https" {
-		creds = credentials.NewTLS(&tls.Config{MinVersion: tls.VersionTLS12})
-	}
-	opts := []grpc.DialOption{
-		grpc.WithTransportCredentials(creds),
-	}
-	if otelCollectorEndpoint != "" {
-		otelHandler := otelgrpc.NewClientHandler(
-			otelgrpc.WithTracerProvider(otel.GetTracerProvider()),
-		)
-		opts = append(opts, grpc.WithStatsHandler(otelHandler))
-	}
-	conn, err := grpc.NewClient(endpoint.Host, opts...)
-	if err != nil {
-		return nil, fmt.Errorf("failed to connect to signer: %w", err)
-	}
-
-	client := signerv1.NewSignerServiceClient(conn)
-	if _, err := client.GetStatus(context.Background(), &signerv1.GetStatusRequest{}); err != nil {
-		return nil, fmt.Errorf("failed to connect to signer: %s", err)
-	}
-	return &signerClient{client: client, conn: conn}, nil
+func New(addr, tlsKeyPin, otelCollectorEndpoint string) (ports.SignerService, error) {
+	return newClient(addr, tlsKeyPin, otelCollectorEndpoint, nil)
 }
 
 func (c *signerClient) GetPubkey(ctx context.Context) (*btcec.PublicKey, error) {
@@ -192,6 +169,70 @@ func parseAddress(addr string) (*url.URL, error) {
 		endpoint.Host = net.JoinHostPort(endpoint.Hostname(), port)
 	}
 	return endpoint, nil
+}
+
+func newClient(
+	addr, tlsKeyPin, otelCollectorEndpoint string, rootCAs *x509.CertPool,
+) (ports.SignerService, error) {
+	endpoint, err := parseAddress(addr)
+	if err != nil {
+		return nil, err
+	}
+	if tlsKeyPin != "" && endpoint.Scheme != "https" {
+		return nil, fmt.Errorf("signer TLS key pin requires an https signer address")
+	}
+	creds := insecure.NewCredentials()
+	if endpoint.Scheme == "https" {
+		tlsConfig, err := newTLSConfig(tlsKeyPin, rootCAs)
+		if err != nil {
+			return nil, err
+		}
+		creds = credentials.NewTLS(tlsConfig)
+	}
+	opts := []grpc.DialOption{
+		grpc.WithTransportCredentials(creds),
+	}
+	if otelCollectorEndpoint != "" {
+		otelHandler := otelgrpc.NewClientHandler(
+			otelgrpc.WithTracerProvider(otel.GetTracerProvider()),
+		)
+		opts = append(opts, grpc.WithStatsHandler(otelHandler))
+	}
+	conn, err := grpc.NewClient(endpoint.Host, opts...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to connect to signer: %w", err)
+	}
+
+	client := signerv1.NewSignerServiceClient(conn)
+	if _, err := client.GetStatus(context.Background(), &signerv1.GetStatusRequest{}); err != nil {
+		return nil, fmt.Errorf("failed to connect to signer: %s", err)
+	}
+	return &signerClient{client: client, conn: conn}, nil
+}
+
+func newTLSConfig(tlsKeyPin string, rootCAs *x509.CertPool) (*tls.Config, error) {
+	config := &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: rootCAs}
+	if tlsKeyPin == "" {
+		return config, nil
+	}
+	pin, err := hex.DecodeString(tlsKeyPin)
+	if err != nil || len(pin) != sha256.Size {
+		return nil, fmt.Errorf(
+			"signer TLS key pin must be a hex SHA-256 of the certificate public key",
+		)
+	}
+	config.InsecureSkipVerify = true // #nosec G402 -- VerifyConnection checks the key pin
+	config.VerifyConnection = func(state tls.ConnectionState) error {
+		if len(state.PeerCertificates) == 0 {
+			return fmt.Errorf("signer presented no TLS certificate")
+		}
+		hash := sha256.Sum256(state.PeerCertificates[0].RawSubjectPublicKeyInfo)
+		if !bytes.Equal(hash[:], pin) {
+			return fmt.Errorf("signer TLS public key does not match the pin")
+		}
+		return nil
+	}
+	return config, nil
 }
 
 func rejected(err error) (string, bool) {

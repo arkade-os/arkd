@@ -94,6 +94,7 @@ type Config struct {
 	FinalizationLockTTL        int64
 	WalletAddr                 string
 	SignerAddr                 string
+	SignerTLSKeyPin            string
 	VtxoTreeExpiry             arklib.RelativeLocktime
 	UnilateralExitDelay        arklib.RelativeLocktime
 	PublicUnilateralExitDelay  arklib.RelativeLocktime
@@ -229,6 +230,7 @@ var (
 	Datadir                   = "DATADIR"
 	WalletAddr                = "WALLET_ADDR"
 	SignerAddr                = "SIGNER_ADDR"
+	SignerTLSKeyPin           = "SIGNER_TLS_KEY_PIN"
 	SessionDuration           = "SESSION_DURATION"
 	BanDuration               = "BAN_DURATION"
 	BanThreshold              = "BAN_THRESHOLD"
@@ -495,6 +497,7 @@ func LoadConfig() (*Config, error) {
 		Datadir:                   viper.GetString(Datadir),
 		WalletAddr:                viper.GetString(WalletAddr),
 		SignerAddr:                signerAddr,
+		SignerTLSKeyPin:           viper.GetString(SignerTLSKeyPin),
 		SessionDuration:           viper.GetInt64(SessionDuration),
 		BanDuration:               viper.GetInt64(BanDuration),
 		BanThreshold:              viper.GetInt64(BanThreshold),
@@ -856,7 +859,7 @@ func (c *Config) signerService() error {
 		return fmt.Errorf("missing signer address")
 	}
 
-	signerSvc, err := signerclient.New(signer, c.OtelCollectorEndpoint)
+	signerSvc, err := signerclient.New(signer, c.SignerTLSKeyPin, c.OtelCollectorEndpoint)
 	if err != nil {
 		return err
 	}
