@@ -45,6 +45,7 @@ type Client interface {
 	)
 	FinalizeTx(ctx context.Context, arkTxid string, finalCheckpointTxs []string) error
 	GetPendingTx(ctx context.Context, proof, message string) ([]AcceptedOffchainTx, error)
+	CosignOnchainTx(ctx context.Context, tx string) (txid string, err error)
 	GetTransactionsStream(ctx context.Context) (<-chan TransactionEvent, func(), error)
 	ModifyStreamTopics(
 		ctx context.Context, addTopics, removeTopics []string,

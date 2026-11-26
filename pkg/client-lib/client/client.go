@@ -379,6 +379,19 @@ func (c *grpcClient) FinalizeTx(
 	return err
 }
 
+func (c *grpcClient) CosignOnchainTx(ctx context.Context, tx string) (string, error) {
+	req := &arkv1.CosignOnchainTxRequest{Tx: tx}
+
+	resp, err := withDigestRefresh(c, ctx, func() (*arkv1.CosignOnchainTxResponse, error) {
+		return c.svc.CosignOnchainTx(ctx, req)
+	})
+	if err != nil {
+		return "", err
+	}
+
+	return resp.GetTxid(), nil
+}
+
 func (c *grpcClient) GetPendingTx(
 	ctx context.Context, proof, message string,
 ) ([]clientlib.AcceptedOffchainTx, error) {
