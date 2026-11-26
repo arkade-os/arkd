@@ -25,7 +25,7 @@
       buildGoModule = pkgs.buildGoModule.override { inherit go; };
 
       # Version here needs to be bumped to match arkd prior to a new EIF tag and deployment.
-      version = "0.9.27";
+      version = "0.9.28-dev";
 
       arkd-signer = buildGoModule {
         pname = "arkd-signer";
@@ -85,7 +85,8 @@
           ENCLAVE_APP_NAME = "arkd-signer";
           # HISTORY
           # =======
-          ENCLAVE_PREVIOUS_PCR0 = "genesis";
+          # 2026-11-25: 75384a5 v0.9.27 (genesis)
+          ENCLAVE_PREVIOUS_PCR0 = "75384a51e62ce7f5bbeeaee58fda07a2874aac770d47a59489b78e221994172c9586de632173a8cdad73f9f9957432aa";
           ENCLAVE_DEV = "false";
           ENCLAVE_METRICS = "true";
           ENCLAVE_MIGRATION_COOLDOWN = "30m";
@@ -133,7 +134,8 @@
           ENCLAVE_APP_NAME = "arkd-signer";
           # HISTORY
           # =======
-          ENCLAVE_PREVIOUS_PCR0 = "genesis";
+          # 2026-11-24: 48b722f v0.9.27 (genesis)
+          ENCLAVE_PREVIOUS_PCR0 = "48b722f36a81282bbb1581ec26be79b3cba07a46887d22b284ecf2333431a20ff32fa22c278da16787ede48776c70632";
           ENCLAVE_DEV = "false";
           ENCLAVE_METRICS = "true";
           ENCLAVE_MIGRATION_COOLDOWN = "30m";
