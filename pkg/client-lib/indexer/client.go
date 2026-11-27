@@ -20,8 +20,9 @@ import (
 )
 
 const (
-	maxPageSize   = 1000
-	maxReqsPerSec = 10
+	maxPageSize           = 1000
+	maxReqsPerSec         = 10
+	maxAssetIdsPerRequest = 10
 	// The server clamps a page down to its own per-endpoint maximum, the smallest
 	// being 100, so maxPages has to cover maxPageSize/100 times more pages than a
 	// honoured maxPageSize would need to keep the same retrievable item ceiling.
@@ -173,7 +174,7 @@ func (a *grpcClient) GetFullVtxoTree(
 	}
 
 	var allTxs clientlib.TxNodes = resp.Tree
-	for resp.Page != nil && resp.Page.Next != resp.Page.Total {
+	for hasMorePages(resp.Page) {
 		nextPage := &clientlib.PageRequest{Index: resp.Page.Next}
 		if o.Page != nil {
 			nextPage.Size = o.Page.Size
@@ -317,32 +318,32 @@ func (a *grpcClient) GetVtxos(
 		return nil, err
 	}
 
-	if o.Page == nil && (len(o.Scripts)+len(o.Outpoints) > maxPageSize) {
-		return a.paginatedGetVtxos(ctx, opts...)
+	if len(o.Scripts) == 0 && len(o.Outpoints) == 0 && len(o.AssetIDs) == 0 {
+		return nil, fmt.Errorf("missing opts")
 	}
 
-	var page *arkv1.IndexerPageRequest
-	if o.Page != nil {
-		page = &arkv1.IndexerPageRequest{
-			Size:  o.Page.Size,
-			Index: o.Page.Index,
-		}
+	// The server answers a request without a page with page one, capped at its
+	// page size, so a caller that asks for no page is walked through every page
+	// and gets the whole set, as it did before the cap.
+	if o.Page == nil {
+		return a.paginatedGetVtxos(ctx, opts...)
 	}
 
 	req := &arkv1.GetVtxosRequest{
 		Scripts:         o.Scripts,
 		Outpoints:       o.FormattedOutpoints(),
+		AssetIds:        o.AssetIDs,
 		SpendableOnly:   o.SpendableOnly,
 		SpentOnly:       o.SpentOnly,
 		RecoverableOnly: o.RecoverableOnly,
 		PendingOnly:     o.PendingOnly,
+		RenewableOnly:   o.RenewableOnly,
 		After:           o.After,
 		Before:          o.Before,
-		Page:            page,
-	}
-
-	if len(o.Scripts) == 0 && len(o.Outpoints) == 0 {
-		return nil, fmt.Errorf("missing opts")
+		Page: &arkv1.IndexerPageRequest{
+			Size:  o.Page.Size,
+			Index: o.Page.Index,
+		},
 	}
 
 	resp, err := a.svc().GetVtxos(ctx, req)
@@ -352,6 +353,45 @@ func (a *grpcClient) GetVtxos(
 
 	return &clientlib.VtxosResponse{
 		Vtxos: newIndexerVtxos(resp.GetVtxos()),
+		Page:  parsePage(resp.GetPage()),
+	}, nil
+}
+
+func (a *grpcClient) GetUtxos(
+	ctx context.Context, opts ...clientlib.GetVtxosOption,
+) (*clientlib.UtxosResponse, error) {
+	o, err := clientlib.ApplyGetVtxosOptions(opts...)
+	if err != nil {
+		return nil, err
+	}
+
+	if len(o.Scripts) == 0 && len(o.Outpoints) == 0 {
+		return nil, fmt.Errorf("missing opts")
+	}
+
+	// The server answers a request without a page with page one, capped at its
+	// page size, so a caller that asks for no page is walked through every page
+	// and gets the whole set, as it did before the cap.
+	if o.Page == nil {
+		return a.paginatedGetUtxos(ctx, opts...)
+	}
+
+	req := &arkv1.GetUtxosRequest{
+		Scripts:   o.Scripts,
+		Outpoints: o.FormattedOutpoints(),
+		Page: &arkv1.IndexerPageRequest{
+			Size:  o.Page.Size,
+			Index: o.Page.Index,
+		},
+	}
+
+	resp, err := a.svc().GetUtxos(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+
+	return &clientlib.UtxosResponse{
+		Utxos: newIndexerUtxos(resp.GetUtxos()),
 		Page:  parsePage(resp.GetPage()),
 	}, nil
 }
@@ -704,17 +744,21 @@ func (a *grpcClient) paginatedGetVtxos(
 	o, _ := clientlib.ApplyGetVtxosOptions(opts...)
 	svc := a.svc()
 
-	fetchPages := func(scripts []string, outpoints []clientlib.Outpoint) ([]clientlib.Vtxo, error) {
+	fetchPages := func(
+		scripts []string, outpoints []clientlib.Outpoint, assetIDs []string,
+	) ([]clientlib.Vtxo, error) {
 		return paginatedFetch(ctx, func(
 			ctx context.Context, page *arkv1.IndexerPageRequest,
 		) ([]clientlib.Vtxo, *arkv1.IndexerPageResponse, error) {
 			resp, err := svc.GetVtxos(ctx, &arkv1.GetVtxosRequest{
 				Scripts:         scripts,
 				Outpoints:       formatOutpoints(outpoints),
+				AssetIds:        assetIDs,
 				SpendableOnly:   o.SpendableOnly,
 				SpentOnly:       o.SpentOnly,
 				RecoverableOnly: o.RecoverableOnly,
 				PendingOnly:     o.PendingOnly,
+				RenewableOnly:   o.RenewableOnly,
 				After:           o.After,
 				Before:          o.Before,
 				Page:            page,
@@ -728,7 +772,7 @@ func (a *grpcClient) paginatedGetVtxos(
 
 	var vtxos []clientlib.Vtxo
 	appendPages := func(scripts []string, outpoints []clientlib.Outpoint) error {
-		pageVtxos, err := fetchPages(scripts, outpoints)
+		pageVtxos, err := fetchPages(scripts, outpoints, nil)
 		if err != nil {
 			return err
 		}
@@ -746,6 +790,22 @@ func (a *grpcClient) paginatedGetVtxos(
 		end := min(offset+maxPageSize, len(o.Outpoints))
 		if err := appendPages(nil, o.Outpoints[offset:end]); err != nil {
 			return nil, err
+		}
+	}
+	// A vtxo holding assets from two chunks is returned by both.
+	seen := make(map[clientlib.Outpoint]struct{})
+	for offset := 0; offset < len(o.AssetIDs); offset += maxAssetIdsPerRequest {
+		end := min(offset+maxAssetIdsPerRequest, len(o.AssetIDs))
+		pageVtxos, err := fetchPages(nil, nil, o.AssetIDs[offset:end])
+		if err != nil {
+			return nil, err
+		}
+		for _, vtxo := range pageVtxos {
+			if _, ok := seen[vtxo.Outpoint]; ok {
+				continue
+			}
+			seen[vtxo.Outpoint] = struct{}{}
+			vtxos = append(vtxos, vtxo)
 		}
 	}
 	return &clientlib.VtxosResponse{Vtxos: vtxos}, nil
@@ -780,6 +840,56 @@ func (a *grpcClient) paginatedGetVirtualTxs(
 		return nil, err
 	}
 	return &clientlib.VirtualTxsResponse{Txs: txs}, nil
+}
+
+func (a *grpcClient) paginatedGetUtxos(
+	ctx context.Context, opts ...clientlib.GetVtxosOption,
+) (*clientlib.UtxosResponse, error) {
+	// nolint
+	o, _ := clientlib.ApplyGetVtxosOptions(opts...)
+	svc := a.svc()
+
+	fetchPages := func(
+		scripts []string, outpoints []clientlib.Outpoint,
+	) ([]clientlib.CosignedUtxo, error) {
+		return paginatedFetch(ctx, func(
+			ctx context.Context, page *arkv1.IndexerPageRequest,
+		) ([]clientlib.CosignedUtxo, *arkv1.IndexerPageResponse, error) {
+			resp, err := svc.GetUtxos(ctx, &arkv1.GetUtxosRequest{
+				Scripts:   scripts,
+				Outpoints: formatOutpoints(outpoints),
+				Page:      page,
+			})
+			if err != nil {
+				return nil, nil, err
+			}
+			return newIndexerUtxos(resp.GetUtxos()), resp.GetPage(), nil
+		})
+	}
+
+	var utxos []clientlib.CosignedUtxo
+	appendPages := func(scripts []string, outpoints []clientlib.Outpoint) error {
+		pageVtxos, err := fetchPages(scripts, outpoints)
+		if err != nil {
+			return err
+		}
+		utxos = append(utxos, pageVtxos...)
+		return nil
+	}
+
+	for offset := 0; offset < len(o.Scripts); offset += maxPageSize {
+		end := min(offset+maxPageSize, len(o.Scripts))
+		if err := appendPages(o.Scripts[offset:end], nil); err != nil {
+			return nil, err
+		}
+	}
+	for offset := 0; offset < len(o.Outpoints); offset += maxPageSize {
+		end := min(offset+maxPageSize, len(o.Outpoints))
+		if err := appendPages(nil, o.Outpoints[offset:end]); err != nil {
+			return nil, err
+		}
+	}
+	return &clientlib.UtxosResponse{Utxos: utxos}, nil
 }
 
 // paginatedFetch fetches all pages from a paginated endpoint, throttling
@@ -838,6 +948,12 @@ func toStreamConnectionState(
 	}
 }
 
+// The server clamps Next to Total on the last page, so Next != Total stops one
+// page early; compare Current instead.
+func hasMorePages(page *clientlib.PageResponse) bool {
+	return page != nil && page.Current < page.Total
+}
+
 func parsePage(page *arkv1.IndexerPageResponse) *clientlib.PageResponse {
 	if page == nil {
 		return nil
@@ -886,5 +1002,34 @@ func newIndexerVtxo(vtxo *arkv1.IndexerVtxo) clientlib.Vtxo {
 		SettledBy:       vtxo.GetSettledBy(),
 		ArkTxid:         vtxo.GetArkTxid(),
 		Assets:          assetLists,
+	}
+}
+
+func newIndexerUtxos(utxos []*arkv1.IndexerUtxo) []clientlib.CosignedUtxo {
+	res := make([]clientlib.CosignedUtxo, 0, len(utxos))
+	for _, utxo := range utxos {
+		res = append(res, newIndexerUtxo(utxo))
+	}
+	return res
+}
+
+func newIndexerUtxo(vtxo *arkv1.IndexerUtxo) clientlib.CosignedUtxo {
+	var confirmedAtTime time.Time
+	if tt := vtxo.GetSpend().GetConfirmedAtTime(); tt > 0 {
+		confirmedAtTime = time.Unix(tt, 0)
+	}
+	return clientlib.CosignedUtxo{
+		Outpoint: clientlib.Outpoint{
+			Txid: vtxo.GetOutpoint().GetTxid(),
+			VOut: vtxo.GetOutpoint().GetVout(),
+		},
+		Script:        vtxo.GetScript(),
+		Amount:        vtxo.GetAmount(),
+		BroadcastedAt: time.Unix(vtxo.GetBroadcastedAt(), 0),
+		Spend: clientlib.UtxoSpend{
+			Txid:              vtxo.GetSpend().GetTxid(),
+			ConfirmedAtTime:   confirmedAtTime,
+			ConfirmedAtHeight: vtxo.GetSpend().GetConfirmedAtHeight(),
+		},
 	}
 }

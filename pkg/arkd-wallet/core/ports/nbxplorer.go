@@ -3,7 +3,7 @@ package ports
 import (
 	"context"
 
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/lnwallet/chainfee"
 )
 
@@ -28,6 +28,16 @@ type Utxo struct {
 	Script        string
 	Address       string
 	Confirmations uint32
+}
+
+// TxNotification is a transaction that spends (Inputs) or creates (Outputs) utxos of watched
+// addresses. ConfirmedAtTime and ConfirmedAtHeight are 0 while the transaction is unconfirmed.
+type TxNotification struct {
+	Txid              string
+	Inputs            []Utxo
+	Outputs           []Utxo
+	ConfirmedAtTime   int64
+	ConfirmedAtHeight uint32
 }
 
 type ScriptPubKeyDetails struct {
@@ -55,7 +65,7 @@ type Nbxplorer interface {
 	IsSpent(ctx context.Context, outpoint wire.OutPoint) (spent bool, err error)
 	WatchAddresses(ctx context.Context, addresses ...string) error
 	UnwatchAddresses(ctx context.Context, addresses ...string) error
-	GetAddressNotifications(ctx context.Context) (<-chan []Utxo, error)
+	GetAddressNotifications(ctx context.Context) (<-chan TxNotification, error)
 
 	Close() error
 }

@@ -4,14 +4,17 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
 	"testing"
 
 	common "github.com/arkade-os/arkd/pkg/ark-lib"
 	"github.com/arkade-os/arkd/pkg/ark-lib/script"
 	"github.com/arkade-os/arkd/pkg/ark-lib/tree"
+	arkerrors "github.com/arkade-os/arkd/pkg/errors"
 	"github.com/btcsuite/btcd/btcec/v2"
-	"github.com/btcsuite/btcd/txscript"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/stretchr/testify/require"
 )
 
@@ -71,8 +74,72 @@ func TestBuildAndSignVtxoTree(t *testing.T) {
 	}
 }
 
-func TestAddSignaturesRejectsInvalidSig(t *testing.T) {
-	testCase, err := generateMockedReceivers(2)
+func TestTreeCoordinatorSession(t *testing.T) {
+	t.Run("rejects an invalid partial signature", func(t *testing.T) {
+		testCase, err := generateMockedReceivers(2)
+		require.NoError(t, err)
+
+		_, batchOutAmount, err := tree.BuildBatchOutput(testCase.receivers, batchOutSweepClosure[:])
+		require.NoError(t, err)
+
+		vtxoTree, err := tree.BuildVtxoTree(
+			rootInput, testCase.receivers, batchOutSweepClosure[:], vtxoTreeExpiry,
+		)
+		require.NoError(t, err)
+
+		coordinator, err := tree.NewTreeCoordinatorSession(
+			batchOutSweepClosure[:], batchOutAmount, vtxoTree,
+		)
+		require.NoError(t, err)
+
+		signers := makeCosigners(t, testCase.privKeys, batchOutAmount, vtxoTree)
+		makeAggregatedNonces(t, signers, coordinator, func(tree.TreeNonces) {})
+
+		pkStr := keyToStr(testCase.privKeys[0])
+		sigs, err := signers[pkStr].Sign()
+		require.NoError(t, err)
+
+		buf, err := hex.DecodeString(pkStr)
+		require.NoError(t, err)
+		pubkey, err := btcec.ParsePubKey(buf)
+		require.NoError(t, err)
+
+		for _, sig := range sigs {
+			sig.S.SetInt(1)
+		}
+
+		shouldBan, err := coordinator.AddSignatures(pubkey, sigs)
+		require.Error(t, err)
+		require.True(t, shouldBan)
+	})
+
+	t.Run("rejects a tx with a single cosigner", func(t *testing.T) {
+		testCase, err := generateMockedReceivers(2)
+		require.NoError(t, err)
+
+		receivers := append(testCase.receivers, tree.Leaf{
+			Outputs: []tree.LeafOutput{{
+				Amount: 1000,
+				Script: "0000000000000000000000000000000000000000000000000000000000000002",
+			}},
+			CosignersPublicKeys: []string{keyToStr(signerPrvkey)},
+		})
+
+		_, batchOutAmount, err := tree.BuildBatchOutput(receivers, batchOutSweepClosure[:])
+		require.NoError(t, err)
+
+		vtxoTree, err := tree.BuildVtxoTree(
+			rootInput, receivers, batchOutSweepClosure[:], vtxoTreeExpiry,
+		)
+		require.NoError(t, err)
+
+		_, err = tree.NewTreeCoordinatorSession(batchOutSweepClosure[:], batchOutAmount, vtxoTree)
+		requireArkError(t, err, arkerrors.NOT_ENOUGH_TREE_TX_COSIGNERS)
+	})
+}
+
+func TestVerifyTreeNonces(t *testing.T) {
+	testCase, err := generateMockedReceivers(4)
 	require.NoError(t, err)
 
 	_, batchOutAmount, err := tree.BuildBatchOutput(testCase.receivers, batchOutSweepClosure[:])
@@ -83,30 +150,85 @@ func TestAddSignaturesRejectsInvalidSig(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	coordinator, err := tree.NewTreeCoordinatorSession(
-		batchOutSweepClosure[:], batchOutAmount, vtxoTree,
-	)
-	require.NoError(t, err)
-
+	cosignerKey := testCase.privKeys[0]
 	signers := makeCosigners(t, testCase.privKeys, batchOutAmount, vtxoTree)
-	makeAggregatedNonces(t, signers, coordinator, func(tree.TreeNonces) {})
-
-	pkStr := keyToStr(testCase.privKeys[0])
-	sigs, err := signers[pkStr].Sign()
+	validNonces, err := signers[keyToStr(cosignerKey)].GetNonces()
 	require.NoError(t, err)
+	require.NotEmpty(t, validNonces)
 
-	buf, err := hex.DecodeString(pkStr)
-	require.NoError(t, err)
-	pubkey, err := btcec.ParsePubKey(buf)
-	require.NoError(t, err)
+	txid := slices.Collect(maps.Keys(validNonces))[0]
 
-	for _, sig := range sigs {
-		sig.S.SetInt(1)
-	}
+	t.Run("valid", func(t *testing.T) {
+		fixtures := []struct {
+			name string
+			edit func(nonces tree.TreeNonces)
+		}{
+			{
+				name: "nonce for every tx to sign",
+				edit: func(tree.TreeNonces) {},
+			},
+			{
+				// clients may send nonces for txs they don't sign
+				name: "extra nonce for a txid not in the tree",
+				edit: func(nonces tree.TreeNonces) {
+					nonces[hex.EncodeToString(make([]byte, 32))] = nonces[txid]
+				},
+			},
+		}
 
-	shouldBan, err := coordinator.AddSignatures(pubkey, sigs)
-	require.Error(t, err)
-	require.True(t, shouldBan)
+		for _, f := range fixtures {
+			t.Run(f.name, func(t *testing.T) {
+				nonces := maps.Clone(validNonces)
+				f.edit(nonces)
+
+				err := tree.VerifyTreeNonces(vtxoTree, cosignerKey.PubKey(), nonces)
+				require.NoError(t, err)
+			})
+		}
+	})
+
+	t.Run("invalid", func(t *testing.T) {
+		fixtures := []struct {
+			name        string
+			edit        func(nonces tree.TreeNonces)
+			expectedErr string
+		}{
+			{
+				name:        "missing nonce",
+				edit:        func(nonces tree.TreeNonces) { delete(nonces, txid) },
+				expectedErr: "missing musig2 nonce",
+			},
+			{
+				name: "invalid first point",
+				edit: func(nonces tree.TreeNonces) {
+					// 0x05 is not a valid prefix for a compressed point
+					nonce := *nonces[txid]
+					nonce.PubNonce[0] = 0x05
+					nonces[txid] = &nonce
+				},
+				expectedErr: "invalid musig2 nonce",
+			},
+			{
+				name: "invalid second point",
+				edit: func(nonces tree.TreeNonces) {
+					nonce := *nonces[txid]
+					nonce.PubNonce[33] = 0x05
+					nonces[txid] = &nonce
+				},
+				expectedErr: "invalid musig2 nonce",
+			},
+		}
+
+		for _, f := range fixtures {
+			t.Run(f.name, func(t *testing.T) {
+				nonces := maps.Clone(validNonces)
+				f.edit(nonces)
+
+				err := tree.VerifyTreeNonces(vtxoTree, cosignerKey.PubKey(), nonces)
+				require.ErrorContains(t, err, f.expectedErr)
+			})
+		}
+	})
 }
 
 func checkNoncesRoundtrip(t *testing.T) func(nonces tree.TreeNonces) {

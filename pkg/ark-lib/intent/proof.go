@@ -13,10 +13,10 @@ import (
 	"github.com/arkade-os/arkd/pkg/ark-lib/txutils"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
-	"github.com/btcsuite/btcd/btcutil/psbt"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/txscript"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/psbt/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 )
 
 var (
@@ -449,6 +449,10 @@ func verifyNoteInput(
 		return fmt.Errorf(
 			"failed to parse control block for note input %d: %w", inputIndex, err,
 		)
+	}
+
+	if err := script.VerifyControlBlockInternalKey(controlBlock); err != nil {
+		return fmt.Errorf("invalid control block for note input %d: %w", inputIndex, err)
 	}
 
 	rootHash := controlBlock.RootHash(tapscriptLeaf.Script)

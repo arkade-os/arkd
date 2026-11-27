@@ -52,8 +52,7 @@ import (
 
 	arklib "github.com/arkade-os/arkd/pkg/ark-lib"
 	clientlib "github.com/arkade-os/arkd/pkg/client-lib"
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/txscript"
+	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/gorilla/websocket"
 	log "github.com/sirupsen/logrus"
 )
@@ -372,7 +371,7 @@ func (e *explorerSvc) SubscribeForAddresses(addresses []string) error {
 		if _, ok := e.subscribedMap[addr]; ok {
 			continue
 		}
-		decoded, err := btcutil.DecodeAddress(addr, nil)
+		decoded, err := arklib.DecodeBitcoinAddress(addr, nil)
 		if err != nil {
 			e.subscribedMu.Unlock()
 			return fmt.Errorf("invalid address: %s", err)
@@ -517,7 +516,7 @@ func (e *explorerSvc) GetUtxos(addresses []string) ([]clientlib.ExplorerUtxo, er
 
 	addrs := make(map[string]string)
 	for _, addr := range addresses {
-		decoded, err := btcutil.DecodeAddress(addr, nil)
+		decoded, err := arklib.DecodeBitcoinAddress(addr, nil)
 		if err != nil {
 			return nil, fmt.Errorf("invalid address: %s", err)
 		}
@@ -1043,6 +1042,13 @@ func (e *explorerSvc) broadcastPackage(txs ...string) (string, error) {
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("failed to broadcast package: %s", string(bodyResponse))
 	}
+	var res broadcastPackageResponse
+	if err := json.Unmarshal(bodyResponse, &res); err != nil {
+		return "", fmt.Errorf("failed to parse broadcast package response: %w", err)
+	}
+	if !strings.Contains(res.Msg, "success") {
+		return "", fmt.Errorf("failed to broadcast package: %s", string(bodyResponse))
+	}
 
 	return string(bodyResponse), nil
 }
@@ -1097,4 +1103,8 @@ func (e *explorerSvc) get(path string, target any) (int, error) {
 	}
 
 	return http.StatusOK, nil
+}
+
+type broadcastPackageResponse struct {
+	Msg string `json:"package_msg"`
 }

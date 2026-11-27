@@ -6,7 +6,7 @@ import (
 	"github.com/arkade-os/arkd/pkg/ark-lib/script"
 	"github.com/arkade-os/arkd/pkg/ark-lib/tree"
 	"github.com/btcsuite/btcd/btcec/v2"
-	"github.com/btcsuite/btcd/btcutil/psbt"
+	"github.com/btcsuite/btcd/psbt/v2"
 )
 
 type Input struct {
@@ -55,16 +55,16 @@ type TxBuilder interface {
 		commitmentTx string, vtxoTree *tree.TxTree,
 		connectorAddress string, connectors *tree.TxTree, err error,
 	)
-	// VerifyForfeitTxs verifies a list of forfeit txs against a set of VTXOs and
-	// connectors.
-	VerifyForfeitTxs(
+	// VerifyAndRebuildForfeitTxs verifies a list of forfeit txs against a set of VTXOs and
+	// connectors, returning rebuilt PSBTs with only the client's VTXO spending proof.
+	VerifyAndRebuildForfeitTxs(
 		vtxos []domain.Vtxo, connectors tree.FlatTxTree, txs []string,
 	) (valid map[domain.Outpoint]ValidForfeitTx, err error)
 	BuildSweepTx(inputs []TxInput) (txid string, signedSweepTx string, err error)
+	FinalizeAndExtract(tx string) (txhex string, err error)
 	GetSweepableBatchOutputs(vtxoTree *tree.TxTree) (
 		vtxoTreeExpiry *arklib.RelativeLocktime, batchOutputs *TxInput, err error,
 	)
-	FinalizeAndExtract(tx string) (txhex string, err error)
 	VerifyVtxoTapscriptSigs(
 		tx string, mustIncludeSignerSig bool,
 	) (valid bool, ptx *psbt.Packet, err error)

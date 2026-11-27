@@ -71,6 +71,21 @@ func (q *Queries) InsertAsset(ctx context.Context, arg InsertAssetParams) error 
 	return err
 }
 
+const insertOnchainTx = `-- name: InsertOnchainTx :exec
+INSERT INTO onchain_tx (txid, tx)
+VALUES ($1, $2)
+`
+
+type InsertOnchainTxParams struct {
+	Txid string
+	Tx   string
+}
+
+func (q *Queries) InsertOnchainTx(ctx context.Context, arg InsertOnchainTxParams) error {
+	_, err := q.db.ExecContext(ctx, insertOnchainTx, arg.Txid, arg.Tx)
+	return err
+}
+
 const insertSettingsHistory = `-- name: InsertSettingsHistory :exec
 INSERT INTO settings_history (changed_at, changed_fields, settings)
 SELECT s.updated_at, $1::text[], to_jsonb(s.*) - 'id'
@@ -80,6 +95,32 @@ WHERE s.id = 1
 
 func (q *Queries) InsertSettingsHistory(ctx context.Context, changedFields []string) error {
 	_, err := q.db.ExecContext(ctx, insertSettingsHistory, pq.Array(changedFields))
+	return err
+}
+
+const insertUtxo = `-- name: InsertUtxo :exec
+INSERT INTO utxo (txid, vout, pubkey, amount, spent_by, created_at)
+VALUES ($1, $2, $3, $4, $5, $6)
+`
+
+type InsertUtxoParams struct {
+	Txid      string
+	Vout      int32
+	Pubkey    sql.NullString
+	Amount    sql.NullInt64
+	SpentBy   string
+	CreatedAt int64
+}
+
+func (q *Queries) InsertUtxo(ctx context.Context, arg InsertUtxoParams) error {
+	_, err := q.db.ExecContext(ctx, insertUtxo,
+		arg.Txid,
+		arg.Vout,
+		arg.Pubkey,
+		arg.Amount,
+		arg.SpentBy,
+		arg.CreatedAt,
+	)
 	return err
 }
 
@@ -132,21 +173,21 @@ func (q *Queries) IsMarkerSwept(ctx context.Context, markerID string) (bool, err
 	return is_swept, err
 }
 
-const selectActiveScriptConvictions = `-- name: SelectActiveScriptConvictions :many
+const selectActiveScriptsConvictions = `-- name: SelectActiveScriptsConvictions :many
 SELECT id, type, created_at, expires_at, crime_type, crime_round_id, crime_reason, pardoned, script FROM conviction 
-WHERE script = $1 
+WHERE script = ANY($1::text[])
 AND pardoned = false 
 AND (expires_at IS NULL OR expires_at > $2)
 ORDER BY created_at ASC
 `
 
-type SelectActiveScriptConvictionsParams struct {
-	Script    sql.NullString
+type SelectActiveScriptsConvictionsParams struct {
+	Scripts   []string
 	ExpiresAt sql.NullInt64
 }
 
-func (q *Queries) SelectActiveScriptConvictions(ctx context.Context, arg SelectActiveScriptConvictionsParams) ([]Conviction, error) {
-	rows, err := q.db.QueryContext(ctx, selectActiveScriptConvictions, arg.Script, arg.ExpiresAt)
+func (q *Queries) SelectActiveScriptsConvictions(ctx context.Context, arg SelectActiveScriptsConvictionsParams) ([]Conviction, error) {
+	rows, err := q.db.QueryContext(ctx, selectActiveScriptsConvictions, pq.Array(arg.Scripts), arg.ExpiresAt)
 	if err != nil {
 		return nil, err
 	}
@@ -164,59 +205,6 @@ func (q *Queries) SelectActiveScriptConvictions(ctx context.Context, arg SelectA
 			&i.CrimeReason,
 			&i.Pardoned,
 			&i.Script,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const selectAllVtxos = `-- name: SelectAllVtxos :many
-SELECT vtxo_vw.txid, vtxo_vw.vout, vtxo_vw.pubkey, vtxo_vw.amount, vtxo_vw.expires_at, vtxo_vw.created_at, vtxo_vw.commitment_txid, vtxo_vw.spent_by, vtxo_vw.spent, vtxo_vw.unrolled, vtxo_vw.preconfirmed, vtxo_vw.settled_by, vtxo_vw.ark_txid, vtxo_vw.intent_id, vtxo_vw.updated_at, vtxo_vw.depth, vtxo_vw.markers, vtxo_vw.commitments, vtxo_vw.swept, vtxo_vw.asset_id, vtxo_vw.asset_amount FROM vtxo_vw
-`
-
-type SelectAllVtxosRow struct {
-	VtxoVw VtxoVw
-}
-
-func (q *Queries) SelectAllVtxos(ctx context.Context) ([]SelectAllVtxosRow, error) {
-	rows, err := q.db.QueryContext(ctx, selectAllVtxos)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []SelectAllVtxosRow
-	for rows.Next() {
-		var i SelectAllVtxosRow
-		if err := rows.Scan(
-			&i.VtxoVw.Txid,
-			&i.VtxoVw.Vout,
-			&i.VtxoVw.Pubkey,
-			&i.VtxoVw.Amount,
-			&i.VtxoVw.ExpiresAt,
-			&i.VtxoVw.CreatedAt,
-			&i.VtxoVw.CommitmentTxid,
-			&i.VtxoVw.SpentBy,
-			&i.VtxoVw.Spent,
-			&i.VtxoVw.Unrolled,
-			&i.VtxoVw.Preconfirmed,
-			&i.VtxoVw.SettledBy,
-			&i.VtxoVw.ArkTxid,
-			&i.VtxoVw.IntentID,
-			&i.VtxoVw.UpdatedAt,
-			&i.VtxoVw.Depth,
-			&i.VtxoVw.Markers,
-			&i.VtxoVw.Commitments,
-			&i.VtxoVw.Swept,
-			&i.VtxoVw.AssetID,
-			&i.VtxoVw.AssetAmount,
 		); err != nil {
 			return nil, err
 		}
@@ -381,6 +369,33 @@ func (q *Queries) SelectAssetsWithUnspentAmountsByIds(ctx context.Context, dolla
 			return nil, err
 		}
 		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const selectCheckpointTxsByTxids = `-- name: SelectCheckpointTxsByTxids :many
+SELECT tx FROM checkpoint_tx WHERE txid = ANY($1::varchar[])
+`
+
+func (q *Queries) SelectCheckpointTxsByTxids(ctx context.Context, txids []string) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, selectCheckpointTxsByTxids, pq.Array(txids))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var tx string
+		if err := rows.Scan(&tx); err != nil {
+			return nil, err
+		}
+		items = append(items, tx)
 	}
 	if err := rows.Close(); err != nil {
 		return nil, err
@@ -557,6 +572,44 @@ func (q *Queries) SelectConvictionsInTimeRange(ctx context.Context, arg SelectCo
 			return nil, err
 		}
 		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const selectExpiredButNotSweptRounds = `-- name: SelectExpiredButNotSweptRounds :many
+SELECT r.txid FROM round_with_commitment_tx_vw r
+WHERE r.swept = false
+AND EXISTS (
+    SELECT 1 FROM vtxo_vw v
+    WHERE v.commitment_txid = r.txid
+      AND v.swept = false AND v.spent = false AND v.unrolled = false
+      AND v.expires_at > 1 AND v.expires_at < $1
+)
+AND NOT EXISTS (
+    SELECT 1 FROM vtxo_vw v
+    WHERE v.commitment_txid = r.txid AND v.unrolled = true
+)
+`
+
+func (q *Queries) SelectExpiredButNotSweptRounds(ctx context.Context, now int64) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, selectExpiredButNotSweptRounds, now)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var txid string
+		if err := rows.Scan(&txid); err != nil {
+			return nil, err
+		}
+		items = append(items, txid)
 	}
 	if err := rows.Close(); err != nil {
 		return nil, err
@@ -991,6 +1044,33 @@ func (q *Queries) SelectOffchainTxsInRange(ctx context.Context, arg SelectOffcha
 	return items, nil
 }
 
+const selectOnchainTxs = `-- name: SelectOnchainTxs :many
+SELECT tx FROM onchain_tx WHERE txid = ANY($1::varchar[])
+`
+
+func (q *Queries) SelectOnchainTxs(ctx context.Context, txids []string) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, selectOnchainTxs, pq.Array(txids))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var tx string
+		if err := rows.Scan(&tx); err != nil {
+			return nil, err
+		}
+		items = append(items, tx)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const selectPendingSpentVtxo = `-- name: SelectPendingSpentVtxo :many
 SELECT v.txid, v.vout, v.pubkey, v.amount, v.expires_at, v.created_at, v.commitment_txid, v.spent_by, v.spent, v.unrolled, v.preconfirmed, v.settled_by, v.ark_txid, v.intent_id, v.updated_at, v.depth, v.markers, v.commitments, v.swept, v.asset_id, v.asset_amount
 FROM vtxo_vw v
@@ -1051,26 +1131,27 @@ func (q *Queries) SelectPendingSpentVtxo(ctx context.Context, arg SelectPendingS
 	return items, nil
 }
 
-const selectPendingSpentVtxosWithPubkeys = `-- name: SelectPendingSpentVtxosWithPubkeys :many
+const selectPendingSpentVtxosByOutpoints = `-- name: SelectPendingSpentVtxosByOutpoints :many
 SELECT v.txid, v.vout, v.pubkey, v.amount, v.expires_at, v.created_at, v.commitment_txid, v.spent_by, v.spent, v.unrolled, v.preconfirmed, v.settled_by, v.ark_txid, v.intent_id, v.updated_at, v.depth, v.markers, v.commitments, v.swept, v.asset_id, v.asset_amount
 FROM vtxo_vw v
-WHERE v.spent = TRUE AND v.unrolled = FALSE and COALESCE(v.settled_by, '') = ''
-    AND v.pubkey = ANY($1::varchar[])
+WHERE (v.txid, v.vout) IN (
+        SELECT unnest($1::text[]), unnest($2::integer[])
+    )
+    AND v.spent = TRUE AND v.unrolled = FALSE and COALESCE(v.settled_by, '') = ''
     AND v.ark_txid IS NOT NULL AND NOT EXISTS (
         SELECT 1 FROM vtxo AS o WHERE o.txid = v.ark_txid
     )
-    AND v.updated_at >= $2::bigint
-    AND ($3::bigint = 0 OR v.updated_at <= $3::bigint)
+ORDER BY v.created_at DESC
 `
 
-type SelectPendingSpentVtxosWithPubkeysParams struct {
-	Column1 []string
-	After   int64
-	Before  int64
+type SelectPendingSpentVtxosByOutpointsParams struct {
+	Txids []string
+	Vouts []int32
 }
 
-func (q *Queries) SelectPendingSpentVtxosWithPubkeys(ctx context.Context, arg SelectPendingSpentVtxosWithPubkeysParams) ([]VtxoVw, error) {
-	rows, err := q.db.QueryContext(ctx, selectPendingSpentVtxosWithPubkeys, pq.Array(arg.Column1), arg.After, arg.Before)
+// Batch form of SelectPendingSpentVtxo.
+func (q *Queries) SelectPendingSpentVtxosByOutpoints(ctx context.Context, arg SelectPendingSpentVtxosByOutpointsParams) ([]VtxoVw, error) {
+	rows, err := q.db.QueryContext(ctx, selectPendingSpentVtxosByOutpoints, pq.Array(arg.Txids), pq.Array(arg.Vouts))
 	if err != nil {
 		return nil, err
 	}
@@ -1781,7 +1862,7 @@ func (q *Queries) SelectScheduledSweeps(ctx context.Context, maxResults int64) (
 }
 
 const selectSettings = `-- name: SelectSettings :one
-SELECT id, session_duration, unrolled_vtxo_min_expiry_margin, ban_threshold, ban_duration, unilateral_exit_delay, public_unilateral_exit_delay, checkpoint_exit_delay, boarding_exit_delay, vtxo_tree_expiry, round_min_participants_count, round_max_participants_count, vtxo_min_amount, vtxo_max_amount, utxo_min_amount, utxo_max_amount, settlement_min_expiry_gap, vtxo_no_csv_validation_cutoff_date, max_tx_weight, max_op_return_outputs, asset_tx_max_weight_ratio, note_uri_prefix, scheduled_session_start_time, scheduled_session_end_time, scheduled_session_period, scheduled_session_duration, scheduled_session_round_min_participants_count, scheduled_session_round_max_participants_count, batch_onchain_input_fee, batch_offchain_input_fee, batch_onchain_output_fee, batch_offchain_output_fee, build_version_header, build_version_header_required, digest_header_required, updated_at, batch_trigger FROM settings WHERE id = 1
+SELECT id, session_duration, unrolled_vtxo_min_expiry_margin, ban_threshold, ban_duration, unilateral_exit_delay, public_unilateral_exit_delay, checkpoint_exit_delay, boarding_exit_delay, vtxo_tree_expiry, round_min_participants_count, round_max_participants_count, vtxo_min_amount, vtxo_max_amount, utxo_min_amount, utxo_max_amount, settlement_min_expiry_gap, vtxo_no_csv_validation_cutoff_date, max_tx_weight, max_op_return_outputs, asset_tx_max_weight_ratio, note_uri_prefix, scheduled_session_start_time, scheduled_session_end_time, scheduled_session_period, scheduled_session_duration, scheduled_session_round_min_participants_count, scheduled_session_round_max_participants_count, batch_onchain_input_fee, batch_offchain_input_fee, batch_onchain_output_fee, batch_offchain_output_fee, build_version_header, build_version_header_required, digest_header_required, updated_at, batch_trigger, finalization_lock_ttl FROM settings WHERE id = 1
 `
 
 func (q *Queries) SelectSettings(ctx context.Context) (Setting, error) {
@@ -1825,6 +1906,7 @@ func (q *Queries) SelectSettings(ctx context.Context) (Setting, error) {
 		&i.DigestHeaderRequired,
 		&i.UpdatedAt,
 		&i.BatchTrigger,
+		&i.FinalizationLockTtl,
 	)
 	return i, err
 }
@@ -1915,11 +1997,14 @@ func (q *Queries) SelectSweepableUnrolledVtxos(ctx context.Context) ([]SelectSwe
 }
 
 const selectSweepableVtxoOutpointsByCommitmentTxid = `-- name: SelectSweepableVtxoOutpointsByCommitmentTxid :many
-SELECT DISTINCT v.txid AS vtxo_txid, v.vout AS vtxo_vout
+SELECT v.txid AS vtxo_txid, v.vout AS vtxo_vout
 FROM vtxo_vw v
-WHERE v.swept = false
-  AND (v.commitment_txid = $1
-    OR (',' || COALESCE(v.commitments::text, '') || ',') LIKE '%,' || $1 || ',%')
+WHERE v.swept = false AND v.commitment_txid = $1
+UNION
+SELECT v.txid AS vtxo_txid, v.vout AS vtxo_vout
+FROM vtxo_vw v
+JOIN vtxo_commitment_txid vc ON vc.vtxo_txid = v.txid AND vc.vtxo_vout = v.vout
+WHERE v.swept = false AND vc.commitment_txid = $1
 `
 
 type SelectSweepableVtxoOutpointsByCommitmentTxidRow struct {
@@ -1927,6 +2012,9 @@ type SelectSweepableVtxoOutpointsByCommitmentTxidRow struct {
 	VtxoVout int32
 }
 
+// Two indexed lookups joined by UNION: vtxo(commitment_txid) for the batch's
+// own vtxos and vtxo_commitment_txid(commitment_txid) for the ones descending
+// from it. An OR over the two falls back to a full scan of vtxo.
 func (q *Queries) SelectSweepableVtxoOutpointsByCommitmentTxid(ctx context.Context, commitmentTxid string) ([]SelectSweepableVtxoOutpointsByCommitmentTxidRow, error) {
 	rows, err := q.db.QueryContext(ctx, selectSweepableVtxoOutpointsByCommitmentTxid, commitmentTxid)
 	if err != nil {
@@ -1936,6 +2024,46 @@ func (q *Queries) SelectSweepableVtxoOutpointsByCommitmentTxid(ctx context.Conte
 	var items []SelectSweepableVtxoOutpointsByCommitmentTxidRow
 	for rows.Next() {
 		var i SelectSweepableVtxoOutpointsByCommitmentTxidRow
+		if err := rows.Scan(&i.VtxoTxid, &i.VtxoVout); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const selectSweepableVtxoOutpointsByCommitmentTxids = `-- name: SelectSweepableVtxoOutpointsByCommitmentTxids :many
+SELECT v.txid AS vtxo_txid, v.vout AS vtxo_vout
+FROM vtxo_vw v
+WHERE v.swept = false AND v.commitment_txid = ANY($1::text[])
+UNION
+SELECT v.txid AS vtxo_txid, v.vout AS vtxo_vout
+FROM vtxo_vw v
+JOIN vtxo_commitment_txid vc ON vc.vtxo_txid = v.txid AND vc.vtxo_vout = v.vout
+WHERE v.swept = false AND vc.commitment_txid = ANY($1::text[])
+`
+
+type SelectSweepableVtxoOutpointsByCommitmentTxidsRow struct {
+	VtxoTxid string
+	VtxoVout int32
+}
+
+// The set form of the query above, for the startup reconciliation.
+func (q *Queries) SelectSweepableVtxoOutpointsByCommitmentTxids(ctx context.Context, commitmentTxids []string) ([]SelectSweepableVtxoOutpointsByCommitmentTxidsRow, error) {
+	rows, err := q.db.QueryContext(ctx, selectSweepableVtxoOutpointsByCommitmentTxids, pq.Array(commitmentTxids))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []SelectSweepableVtxoOutpointsByCommitmentTxidsRow
+	for rows.Next() {
+		var i SelectSweepableVtxoOutpointsByCommitmentTxidsRow
 		if err := rows.Scan(&i.VtxoTxid, &i.VtxoVout); err != nil {
 			return nil, err
 		}
@@ -1967,6 +2095,38 @@ func (q *Queries) SelectSweptMarkersByIds(ctx context.Context, markerIds []strin
 			return nil, err
 		}
 		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const selectSweptRounds = `-- name: SelectSweptRounds :many
+SELECT txid FROM round_with_commitment_tx_vw r
+WHERE r.swept = true AND r.ended = true AND r.failed = false
+AND EXISTS (
+    SELECT 1 FROM tx tree_tx
+    WHERE tree_tx.round_id = r.id AND tree_tx.type = 'tree'
+)
+`
+
+func (q *Queries) SelectSweptRounds(ctx context.Context) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, selectSweptRounds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var txid string
+		if err := rows.Scan(&txid); err != nil {
+			return nil, err
+		}
+		items = append(items, txid)
 	}
 	if err := rows.Close(); err != nil {
 		return nil, err
@@ -2028,6 +2188,199 @@ func (q *Queries) SelectTxs(ctx context.Context, dollar_1 []string) ([]SelectTxs
 	for rows.Next() {
 		var i SelectTxsRow
 		if err := rows.Scan(&i.Txid, &i.Data); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const selectUnconfirmedSpentUtxos = `-- name: SelectUnconfirmedSpentUtxos :many
+SELECT u.txid, u.vout, u.pubkey, u.amount, u.spent_by, u.created_at, u.spend_confirmed_at_time, u.spend_confirmed_at_height, u.is_vtxo,
+    EXISTS (SELECT 1 FROM onchain_tx o WHERE o.txid = u.spent_by) AS is_cosigned
+FROM utxo_vw u
+WHERE u.spend_confirmed_at_time IS NULL AND u.spend_confirmed_at_height IS NULL
+`
+
+type SelectUnconfirmedSpentUtxosRow struct {
+	UtxoVw     UtxoVw
+	IsCosigned bool
+}
+
+func (q *Queries) SelectUnconfirmedSpentUtxos(ctx context.Context) ([]SelectUnconfirmedSpentUtxosRow, error) {
+	rows, err := q.db.QueryContext(ctx, selectUnconfirmedSpentUtxos)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []SelectUnconfirmedSpentUtxosRow
+	for rows.Next() {
+		var i SelectUnconfirmedSpentUtxosRow
+		if err := rows.Scan(
+			&i.UtxoVw.Txid,
+			&i.UtxoVw.Vout,
+			&i.UtxoVw.Pubkey,
+			&i.UtxoVw.Amount,
+			&i.UtxoVw.SpentBy,
+			&i.UtxoVw.CreatedAt,
+			&i.UtxoVw.SpendConfirmedAtTime,
+			&i.UtxoVw.SpendConfirmedAtHeight,
+			&i.UtxoVw.IsVtxo,
+			&i.IsCosigned,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const selectUnconfirmedUtxosWithSpendingTxid = `-- name: SelectUnconfirmedUtxosWithSpendingTxid :many
+SELECT txid, vout, pubkey, amount, spent_by, created_at, spend_confirmed_at_time, spend_confirmed_at_height, is_vtxo FROM utxo_vw
+WHERE spend_confirmed_at_time IS NULL AND spend_confirmed_at_height IS NULL AND spent_by = $1
+`
+
+func (q *Queries) SelectUnconfirmedUtxosWithSpendingTxid(ctx context.Context, txid string) ([]UtxoVw, error) {
+	rows, err := q.db.QueryContext(ctx, selectUnconfirmedUtxosWithSpendingTxid, txid)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []UtxoVw
+	for rows.Next() {
+		var i UtxoVw
+		if err := rows.Scan(
+			&i.Txid,
+			&i.Vout,
+			&i.Pubkey,
+			&i.Amount,
+			&i.SpentBy,
+			&i.CreatedAt,
+			&i.SpendConfirmedAtTime,
+			&i.SpendConfirmedAtHeight,
+			&i.IsVtxo,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const selectUtxosByOutpoints = `-- name: SelectUtxosByOutpoints :many
+SELECT txid, vout, pubkey, amount, spent_by, created_at, spend_confirmed_at_time, spend_confirmed_at_height, is_vtxo FROM utxo_vw
+WHERE (txid, vout) IN (
+    SELECT unnest($1::text[]), unnest($2::integer[])
+)
+ORDER BY txid, vout
+`
+
+type SelectUtxosByOutpointsParams struct {
+	Txids []string
+	Vouts []int32
+}
+
+func (q *Queries) SelectUtxosByOutpoints(ctx context.Context, arg SelectUtxosByOutpointsParams) ([]UtxoVw, error) {
+	rows, err := q.db.QueryContext(ctx, selectUtxosByOutpoints, pq.Array(arg.Txids), pq.Array(arg.Vouts))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []UtxoVw
+	for rows.Next() {
+		var i UtxoVw
+		if err := rows.Scan(
+			&i.Txid,
+			&i.Vout,
+			&i.Pubkey,
+			&i.Amount,
+			&i.SpentBy,
+			&i.CreatedAt,
+			&i.SpendConfirmedAtTime,
+			&i.SpendConfirmedAtHeight,
+			&i.IsVtxo,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const selectUtxosWithPubkeysPage = `-- name: SelectUtxosWithPubkeysPage :many
+WITH matching AS (
+    SELECT DISTINCT u.txid, u.vout, u.created_at
+    FROM utxo_vw u
+    WHERE u.pubkey = ANY($1::varchar[])
+), page AS (
+    SELECT m.txid, m.vout, m.created_at, COUNT(*) OVER ()::integer AS total
+    FROM matching m
+    ORDER BY m.created_at DESC, m.txid, m.vout
+    LIMIT (CASE WHEN $3::integer <= 0 THEN NULL ELSE $3::integer END)
+    OFFSET $2::integer
+)
+SELECT utxo_vw.txid, utxo_vw.vout, utxo_vw.pubkey, utxo_vw.amount, utxo_vw.spent_by, utxo_vw.created_at, utxo_vw.spend_confirmed_at_time, utxo_vw.spend_confirmed_at_height, utxo_vw.is_vtxo, page.total FROM utxo_vw
+JOIN page ON utxo_vw.txid = page.txid AND utxo_vw.vout = page.vout
+ORDER BY page.created_at DESC, page.txid, page.vout
+`
+
+type SelectUtxosWithPubkeysPageParams struct {
+	Pubkeys []string
+	Off     int32
+	Lim     int32
+}
+
+type SelectUtxosWithPubkeysPageRow struct {
+	UtxoVw UtxoVw
+	Total  int32
+}
+
+// Paged, filtered utxo query by pubkeys.
+func (q *Queries) SelectUtxosWithPubkeysPage(ctx context.Context, arg SelectUtxosWithPubkeysPageParams) ([]SelectUtxosWithPubkeysPageRow, error) {
+	rows, err := q.db.QueryContext(ctx, selectUtxosWithPubkeysPage, pq.Array(arg.Pubkeys), arg.Off, arg.Lim)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []SelectUtxosWithPubkeysPageRow
+	for rows.Next() {
+		var i SelectUtxosWithPubkeysPageRow
+		if err := rows.Scan(
+			&i.UtxoVw.Txid,
+			&i.UtxoVw.Vout,
+			&i.UtxoVw.Pubkey,
+			&i.UtxoVw.Amount,
+			&i.UtxoVw.SpentBy,
+			&i.UtxoVw.CreatedAt,
+			&i.UtxoVw.SpendConfirmedAtTime,
+			&i.UtxoVw.SpendConfirmedAtHeight,
+			&i.UtxoVw.IsVtxo,
+			&i.Total,
+		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -2397,6 +2750,69 @@ func (q *Queries) SelectVtxosByMarkerId(ctx context.Context, markerID string) ([
 	return items, nil
 }
 
+const selectVtxosByOutpoints = `-- name: SelectVtxosByOutpoints :many
+SELECT vtxo_vw.txid, vtxo_vw.vout, vtxo_vw.pubkey, vtxo_vw.amount, vtxo_vw.expires_at, vtxo_vw.created_at, vtxo_vw.commitment_txid, vtxo_vw.spent_by, vtxo_vw.spent, vtxo_vw.unrolled, vtxo_vw.preconfirmed, vtxo_vw.settled_by, vtxo_vw.ark_txid, vtxo_vw.intent_id, vtxo_vw.updated_at, vtxo_vw.depth, vtxo_vw.markers, vtxo_vw.commitments, vtxo_vw.swept, vtxo_vw.asset_id, vtxo_vw.asset_amount FROM vtxo_vw
+WHERE (vtxo_vw.txid, vtxo_vw.vout) IN (
+    SELECT unnest($1::text[]), unnest($2::integer[])
+)
+ORDER BY vtxo_vw.txid, vtxo_vw.vout
+`
+
+type SelectVtxosByOutpointsParams struct {
+	Txids []string
+	Vouts []int32
+}
+
+type SelectVtxosByOutpointsRow struct {
+	VtxoVw VtxoVw
+}
+
+// Batch form of SelectVtxo matching exact (txid, vout) pairs.
+func (q *Queries) SelectVtxosByOutpoints(ctx context.Context, arg SelectVtxosByOutpointsParams) ([]SelectVtxosByOutpointsRow, error) {
+	rows, err := q.db.QueryContext(ctx, selectVtxosByOutpoints, pq.Array(arg.Txids), pq.Array(arg.Vouts))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []SelectVtxosByOutpointsRow
+	for rows.Next() {
+		var i SelectVtxosByOutpointsRow
+		if err := rows.Scan(
+			&i.VtxoVw.Txid,
+			&i.VtxoVw.Vout,
+			&i.VtxoVw.Pubkey,
+			&i.VtxoVw.Amount,
+			&i.VtxoVw.ExpiresAt,
+			&i.VtxoVw.CreatedAt,
+			&i.VtxoVw.CommitmentTxid,
+			&i.VtxoVw.SpentBy,
+			&i.VtxoVw.Spent,
+			&i.VtxoVw.Unrolled,
+			&i.VtxoVw.Preconfirmed,
+			&i.VtxoVw.SettledBy,
+			&i.VtxoVw.ArkTxid,
+			&i.VtxoVw.IntentID,
+			&i.VtxoVw.UpdatedAt,
+			&i.VtxoVw.Depth,
+			&i.VtxoVw.Markers,
+			&i.VtxoVw.Commitments,
+			&i.VtxoVw.Swept,
+			&i.VtxoVw.AssetID,
+			&i.VtxoVw.AssetAmount,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const selectVtxosOutpointsByArkTxidRecursive = `-- name: SelectVtxosOutpointsByArkTxidRecursive :many
 WITH RECURSIVE descendants_chain AS (
     -- seed: only the specific outpoint, not all vouts of the txid
@@ -2467,32 +2883,89 @@ func (q *Queries) SelectVtxosOutpointsByArkTxidRecursive(ctx context.Context, ar
 	return items, nil
 }
 
-const selectVtxosWithPubkeys = `-- name: SelectVtxosWithPubkeys :many
-SELECT vtxo_vw.txid, vtxo_vw.vout, vtxo_vw.pubkey, vtxo_vw.amount, vtxo_vw.expires_at, vtxo_vw.created_at, vtxo_vw.commitment_txid, vtxo_vw.spent_by, vtxo_vw.spent, vtxo_vw.unrolled, vtxo_vw.preconfirmed, vtxo_vw.settled_by, vtxo_vw.ark_txid, vtxo_vw.intent_id, vtxo_vw.updated_at, vtxo_vw.depth, vtxo_vw.markers, vtxo_vw.commitments, vtxo_vw.swept, vtxo_vw.asset_id, vtxo_vw.asset_amount FROM vtxo_vw
-WHERE vtxo_vw.pubkey = ANY($1::varchar[])
-    AND vtxo_vw.updated_at >= $2::bigint
-    AND ($3::bigint = 0 OR vtxo_vw.updated_at <= $3::bigint)
+const selectVtxosWithAssetsPage = `-- name: SelectVtxosWithAssetsPage :many
+WITH matching AS (
+    SELECT DISTINCT v.txid, v.vout, v.created_at
+    FROM asset_projection ap
+    JOIN vtxo_vw v ON v.txid = ap.txid AND v.vout = ap.vout AND v.asset_id = ap.asset_id
+    WHERE ap.asset_id = ANY($1::text[])
+        AND v.updated_at >= $2::bigint
+        AND ($3::bigint = 0 OR v.updated_at <= $3::bigint)
+        AND (NOT $4::boolean OR (
+            v.spent = false AND COALESCE(v.swept, false) = false AND v.unrolled = false
+        ))
+        AND (NOT $5::boolean OR (
+            v.spent = true OR COALESCE(v.swept, false) = true OR v.unrolled = true
+        ))
+        AND (NOT $6::boolean OR (v.spent = false AND v.unrolled = false))
+        AND (NOT $7::boolean OR (
+            v.spent = false AND v.unrolled = false AND (
+                COALESCE(v.swept, false) = true
+                OR (v.commitments = '' AND v.commitment_txid = '')
+            )
+        ))
+        AND (NOT $8::boolean OR (
+            v.spent = true AND v.unrolled = false AND COALESCE(v.settled_by, '') = ''
+            AND v.ark_txid IS NOT NULL AND NOT EXISTS (
+                SELECT 1 FROM vtxo AS o WHERE o.txid = v.ark_txid
+            )
+        ))
+), page AS (
+    SELECT m.txid, m.vout, m.created_at, COUNT(*) OVER ()::integer AS total
+    FROM matching m
+    ORDER BY m.created_at DESC, m.txid, m.vout
+    LIMIT (CASE WHEN $10::integer <= 0 THEN NULL ELSE $10::integer END)
+    OFFSET $9::integer
+)
+SELECT vtxo_vw.txid, vtxo_vw.vout, vtxo_vw.pubkey, vtxo_vw.amount, vtxo_vw.expires_at, vtxo_vw.created_at, vtxo_vw.commitment_txid, vtxo_vw.spent_by, vtxo_vw.spent, vtxo_vw.unrolled, vtxo_vw.preconfirmed, vtxo_vw.settled_by, vtxo_vw.ark_txid, vtxo_vw.intent_id, vtxo_vw.updated_at, vtxo_vw.depth, vtxo_vw.markers, vtxo_vw.commitments, vtxo_vw.swept, vtxo_vw.asset_id, vtxo_vw.asset_amount, page.total FROM vtxo_vw
+JOIN page ON vtxo_vw.txid = page.txid AND vtxo_vw.vout = page.vout
+ORDER BY page.created_at DESC, page.txid, page.vout
 `
 
-type SelectVtxosWithPubkeysParams struct {
-	Column1 []string
-	After   int64
-	Before  int64
+type SelectVtxosWithAssetsPageParams struct {
+	AssetIds        []string
+	After           int64
+	Before          int64
+	SpendableOnly   bool
+	SpentOnly       bool
+	RenewableOnly   bool
+	RecoverableOnly bool
+	PendingOnly     bool
+	Off             int32
+	Lim             int32
 }
 
-type SelectVtxosWithPubkeysRow struct {
+type SelectVtxosWithAssetsPageRow struct {
 	VtxoVw VtxoVw
+	Total  int32
 }
 
-func (q *Queries) SelectVtxosWithPubkeys(ctx context.Context, arg SelectVtxosWithPubkeysParams) ([]SelectVtxosWithPubkeysRow, error) {
-	rows, err := q.db.QueryContext(ctx, selectVtxosWithPubkeys, pq.Array(arg.Column1), arg.After, arg.Before)
+// Paged vtxos holding any of the assets, with the same flags as SelectVtxosWithPubkeysPage.
+// Starts from asset_projection so the lookup can use its primary key index on
+// (asset_id, txid, vout). Filtering on vtxo_vw.asset_id can't use that index and
+// would scan every vtxo, because that column is a COALESCE over a LEFT JOIN.
+// Matching the view's asset_id keeps one row per vtxo and asset, so the page is
+// taken over DISTINCT outpoints to count a vtxo holding several of them once.
+func (q *Queries) SelectVtxosWithAssetsPage(ctx context.Context, arg SelectVtxosWithAssetsPageParams) ([]SelectVtxosWithAssetsPageRow, error) {
+	rows, err := q.db.QueryContext(ctx, selectVtxosWithAssetsPage,
+		pq.Array(arg.AssetIds),
+		arg.After,
+		arg.Before,
+		arg.SpendableOnly,
+		arg.SpentOnly,
+		arg.RenewableOnly,
+		arg.RecoverableOnly,
+		arg.PendingOnly,
+		arg.Off,
+		arg.Lim,
+	)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []SelectVtxosWithPubkeysRow
+	var items []SelectVtxosWithAssetsPageRow
 	for rows.Next() {
-		var i SelectVtxosWithPubkeysRow
+		var i SelectVtxosWithAssetsPageRow
 		if err := rows.Scan(
 			&i.VtxoVw.Txid,
 			&i.VtxoVw.Vout,
@@ -2515,6 +2988,7 @@ func (q *Queries) SelectVtxosWithPubkeys(ctx context.Context, arg SelectVtxosWit
 			&i.VtxoVw.Swept,
 			&i.VtxoVw.AssetID,
 			&i.VtxoVw.AssetAmount,
+			&i.Total,
 		); err != nil {
 			return nil, err
 		}
@@ -2529,6 +3003,133 @@ func (q *Queries) SelectVtxosWithPubkeys(ctx context.Context, arg SelectVtxosWit
 	return items, nil
 }
 
+const selectVtxosWithPubkeysPage = `-- name: SelectVtxosWithPubkeysPage :many
+WITH matching AS (
+    SELECT DISTINCT v.txid, v.vout, v.created_at
+    FROM vtxo_vw v
+    WHERE v.pubkey = ANY($1::varchar[])
+        AND v.updated_at >= $2::bigint
+        AND ($3::bigint = 0 OR v.updated_at <= $3::bigint)
+        AND (NOT $4::boolean OR (
+            v.spent = false AND COALESCE(v.swept, false) = false AND v.unrolled = false
+        ))
+        AND (NOT $5::boolean OR (
+            v.spent = true OR COALESCE(v.swept, false) = true OR v.unrolled = true
+        ))
+        AND (NOT $6::boolean OR (v.spent = false AND v.unrolled = false))
+        AND (NOT $7::boolean OR (
+            v.spent = false AND v.unrolled = false AND (
+                COALESCE(v.swept, false) = true
+                OR (v.commitments = '' AND v.commitment_txid = '')
+            )
+        ))
+        AND (NOT $8::boolean OR (
+            v.spent = true AND v.unrolled = false AND COALESCE(v.settled_by, '') = ''
+            AND v.ark_txid IS NOT NULL AND NOT EXISTS (
+                SELECT 1 FROM vtxo AS o WHERE o.txid = v.ark_txid
+            )
+        ))
+), page AS (
+    SELECT m.txid, m.vout, m.created_at, COUNT(*) OVER ()::integer AS total
+    FROM matching m
+    ORDER BY m.created_at DESC, m.txid, m.vout
+    LIMIT (CASE WHEN $10::integer <= 0 THEN NULL ELSE $10::integer END)
+    OFFSET $9::integer
+)
+SELECT vtxo_vw.txid, vtxo_vw.vout, vtxo_vw.pubkey, vtxo_vw.amount, vtxo_vw.expires_at, vtxo_vw.created_at, vtxo_vw.commitment_txid, vtxo_vw.spent_by, vtxo_vw.spent, vtxo_vw.unrolled, vtxo_vw.preconfirmed, vtxo_vw.settled_by, vtxo_vw.ark_txid, vtxo_vw.intent_id, vtxo_vw.updated_at, vtxo_vw.depth, vtxo_vw.markers, vtxo_vw.commitments, vtxo_vw.swept, vtxo_vw.asset_id, vtxo_vw.asset_amount, page.total FROM vtxo_vw
+JOIN page ON vtxo_vw.txid = page.txid AND vtxo_vw.vout = page.vout
+ORDER BY page.created_at DESC, page.txid, page.vout
+`
+
+type SelectVtxosWithPubkeysPageParams struct {
+	Pubkeys         []string
+	After           int64
+	Before          int64
+	SpendableOnly   bool
+	SpentOnly       bool
+	RenewableOnly   bool
+	RecoverableOnly bool
+	PendingOnly     bool
+	Off             int32
+	Lim             int32
+}
+
+type SelectVtxosWithPubkeysPageRow struct {
+	VtxoVw VtxoVw
+	Total  int32
+}
+
+// Paged, filtered vtxo query by pubkeys. Each flag is inert when
+// false. vtxo_vw has one row per asset, so the page is taken over DISTINCT
+// outpoints and COUNT(*) OVER () counts vtxos, not asset rows.
+func (q *Queries) SelectVtxosWithPubkeysPage(ctx context.Context, arg SelectVtxosWithPubkeysPageParams) ([]SelectVtxosWithPubkeysPageRow, error) {
+	rows, err := q.db.QueryContext(ctx, selectVtxosWithPubkeysPage,
+		pq.Array(arg.Pubkeys),
+		arg.After,
+		arg.Before,
+		arg.SpendableOnly,
+		arg.SpentOnly,
+		arg.RenewableOnly,
+		arg.RecoverableOnly,
+		arg.PendingOnly,
+		arg.Off,
+		arg.Lim,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []SelectVtxosWithPubkeysPageRow
+	for rows.Next() {
+		var i SelectVtxosWithPubkeysPageRow
+		if err := rows.Scan(
+			&i.VtxoVw.Txid,
+			&i.VtxoVw.Vout,
+			&i.VtxoVw.Pubkey,
+			&i.VtxoVw.Amount,
+			&i.VtxoVw.ExpiresAt,
+			&i.VtxoVw.CreatedAt,
+			&i.VtxoVw.CommitmentTxid,
+			&i.VtxoVw.SpentBy,
+			&i.VtxoVw.Spent,
+			&i.VtxoVw.Unrolled,
+			&i.VtxoVw.Preconfirmed,
+			&i.VtxoVw.SettledBy,
+			&i.VtxoVw.ArkTxid,
+			&i.VtxoVw.IntentID,
+			&i.VtxoVw.UpdatedAt,
+			&i.VtxoVw.Depth,
+			&i.VtxoVw.Markers,
+			&i.VtxoVw.Commitments,
+			&i.VtxoVw.Swept,
+			&i.VtxoVw.AssetID,
+			&i.VtxoVw.AssetAmount,
+			&i.Total,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const sweepRounds = `-- name: SweepRounds :exec
+UPDATE round SET swept = true WHERE id in (
+  SELECT id FROM round_with_commitment_tx_vw WHERE txid = ANY($1::varchar[])
+)
+`
+
+func (q *Queries) SweepRounds(ctx context.Context, txids []string) error {
+	_, err := q.db.ExecContext(ctx, sweepRounds, pq.Array(txids))
+	return err
+}
+
 const updateConvictionPardoned = `-- name: UpdateConvictionPardoned :exec
 UPDATE conviction SET pardoned = true WHERE id = $1
 `
@@ -2536,6 +3137,31 @@ UPDATE conviction SET pardoned = true WHERE id = $1
 func (q *Queries) UpdateConvictionPardoned(ctx context.Context, id string) error {
 	_, err := q.db.ExecContext(ctx, updateConvictionPardoned, id)
 	return err
+}
+
+const updateUtxo = `-- name: UpdateUtxo :execrows
+UPDATE utxo SET spend_confirmed_at_time = $1, spend_confirmed_at_height = $2
+WHERE txid = $3 AND vout = $4 AND spend_confirmed_at_time IS NULL
+`
+
+type UpdateUtxoParams struct {
+	SpendConfirmedAtTime   sql.NullInt64
+	SpendConfirmedAtHeight sql.NullInt64
+	Txid                   string
+	Vout                   int32
+}
+
+func (q *Queries) UpdateUtxo(ctx context.Context, arg UpdateUtxoParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, updateUtxo,
+		arg.SpendConfirmedAtTime,
+		arg.SpendConfirmedAtHeight,
+		arg.Txid,
+		arg.Vout,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const updateVtxoExpiration = `-- name: UpdateVtxoExpiration :exec
@@ -2627,18 +3253,59 @@ func (q *Queries) UpdateVtxoSpent(ctx context.Context, arg UpdateVtxoSpentParams
 	return err
 }
 
-const updateVtxoUnrolled = `-- name: UpdateVtxoUnrolled :exec
-UPDATE vtxo SET unrolled = true, updated_at = (EXTRACT(EPOCH FROM NOW()) * 1000)::BIGINT WHERE txid = $1 AND vout = $2
+const updateVtxosUnrolled = `-- name: UpdateVtxosUnrolled :many
+  UPDATE vtxo SET unrolled = true, updated_at = (EXTRACT(EPOCH FROM NOW()) * 1000)::BIGINT
+  WHERE (txid, vout) IN (
+      SELECT unnest($1::text[]), unnest($2::integer[])
+  )
+  AND unrolled = false
+  RETURNING txid, vout, pubkey, amount, expires_at, created_at, commitment_txid, spent_by, spent, unrolled, preconfirmed, settled_by, ark_txid, intent_id, updated_at, depth, markers
 `
 
-type UpdateVtxoUnrolledParams struct {
-	Txid string
-	Vout int32
+type UpdateVtxosUnrolledParams struct {
+	Txids []string
+	Vouts []int32
 }
 
-func (q *Queries) UpdateVtxoUnrolled(ctx context.Context, arg UpdateVtxoUnrolledParams) error {
-	_, err := q.db.ExecContext(ctx, updateVtxoUnrolled, arg.Txid, arg.Vout)
-	return err
+func (q *Queries) UpdateVtxosUnrolled(ctx context.Context, arg UpdateVtxosUnrolledParams) ([]Vtxo, error) {
+	rows, err := q.db.QueryContext(ctx, updateVtxosUnrolled, pq.Array(arg.Txids), pq.Array(arg.Vouts))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []Vtxo
+	for rows.Next() {
+		var i Vtxo
+		if err := rows.Scan(
+			&i.Txid,
+			&i.Vout,
+			&i.Pubkey,
+			&i.Amount,
+			&i.ExpiresAt,
+			&i.CreatedAt,
+			&i.CommitmentTxid,
+			&i.SpentBy,
+			&i.Spent,
+			&i.Unrolled,
+			&i.Preconfirmed,
+			&i.SettledBy,
+			&i.ArkTxid,
+			&i.IntentID,
+			&i.UpdatedAt,
+			&i.Depth,
+			&i.Markers,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const upsertCheckpointTx = `-- name: UpsertCheckpointTx :exec
@@ -2876,7 +3543,7 @@ const upsertSettings = `-- name: UpsertSettings :exec
 INSERT INTO settings (
     id,
     session_duration, unrolled_vtxo_min_expiry_margin,
-    ban_threshold, ban_duration,
+    ban_threshold, ban_duration, finalization_lock_ttl,
     unilateral_exit_delay, public_unilateral_exit_delay,
     checkpoint_exit_delay, boarding_exit_delay, vtxo_tree_expiry,
     round_min_participants_count, round_max_participants_count,
@@ -2896,29 +3563,30 @@ INSERT INTO settings (
 ) VALUES (
     1,
     $1, $2,
-    $3, $4,
-    $5, $6,
-    $7, $8, $9,
-    $10, $11,
-    $12, $13, $14, $15,
-    $16, $17,
-    $18, $19, $20,
-    $21,
-    $22, $23,
-    $24, $25,
-    $26,
+    $3, $4, $5,
+    $6, $7,
+    $8, $9, $10,
+    $11, $12,
+    $13, $14, $15, $16,
+    $17, $18,
+    $19, $20, $21,
+    $22,
+    $23, $24,
+    $25, $26,
     $27,
-    $28, $29,
-    $30, $31,
-    $32, $33, $34,
-    $35,
-    $36
+    $28,
+    $29, $30,
+    $31, $32,
+    $33, $34, $35,
+    $36,
+    $37
 )
 ON CONFLICT(id) DO UPDATE SET
     session_duration = EXCLUDED.session_duration,
     unrolled_vtxo_min_expiry_margin = EXCLUDED.unrolled_vtxo_min_expiry_margin,
     ban_threshold = EXCLUDED.ban_threshold,
     ban_duration = EXCLUDED.ban_duration,
+    finalization_lock_ttl = EXCLUDED.finalization_lock_ttl,
     unilateral_exit_delay = EXCLUDED.unilateral_exit_delay,
     public_unilateral_exit_delay = EXCLUDED.public_unilateral_exit_delay,
     checkpoint_exit_delay = EXCLUDED.checkpoint_exit_delay,
@@ -2960,6 +3628,7 @@ type UpsertSettingsParams struct {
 	UnrolledVtxoMinExpiryMargin               int64
 	BanThreshold                              int64
 	BanDuration                               int64
+	FinalizationLockTtl                       int64
 	UnilateralExitDelay                       int64
 	PublicUnilateralExitDelay                 int64
 	CheckpointExitDelay                       int64
@@ -3000,6 +3669,7 @@ func (q *Queries) UpsertSettings(ctx context.Context, arg UpsertSettingsParams) 
 		arg.UnrolledVtxoMinExpiryMargin,
 		arg.BanThreshold,
 		arg.BanDuration,
+		arg.FinalizationLockTtl,
 		arg.UnilateralExitDelay,
 		arg.PublicUnilateralExitDelay,
 		arg.CheckpointExitDelay,

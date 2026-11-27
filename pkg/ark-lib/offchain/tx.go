@@ -6,9 +6,9 @@ import (
 	common "github.com/arkade-os/arkd/pkg/ark-lib"
 	"github.com/arkade-os/arkd/pkg/ark-lib/script"
 	"github.com/arkade-os/arkd/pkg/ark-lib/txutils"
-	"github.com/btcsuite/btcd/btcutil/psbt"
-	"github.com/btcsuite/btcd/txscript"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/psbt/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/waddrmgr"
 )
 
@@ -25,11 +25,27 @@ type VtxoInput struct {
 	// RevealedTapscripts is the whole taproot tree of the vtxo
 	// it must be revealed to the ark operator in order to verify the spent paths are valid
 	RevealedTapscripts []string
+	// Optional condition witness if the input has one
+	ConditionWitness wire.TxWitness
 }
 
 // BuildTxs builds the ark and checkpoint txs for the given inputs and outputs.
 func BuildTxs(
 	vtxos []VtxoInput, outputs []*wire.TxOut, signerUnrollScript []byte,
+) (*psbt.Packet, []*psbt.Packet, error) {
+	return buildTxs(vtxos, outputs, signerUnrollScript, false)
+}
+
+// BuildTxsWithFee is BuildTxs, but inputs may exceed outputs. The difference goes to the P2A
+// output: a tx with ephemeral dust must pay zero fee, so the CPFP child spends it as fee.
+func BuildTxsWithFee(
+	vtxos []VtxoInput, outputs []*wire.TxOut, signerUnrollScript []byte,
+) (*psbt.Packet, []*psbt.Packet, error) {
+	return buildTxs(vtxos, outputs, signerUnrollScript, true)
+}
+
+func buildTxs(
+	vtxos []VtxoInput, outputs []*wire.TxOut, signerUnrollScript []byte, allowFee bool,
 ) (*psbt.Packet, []*psbt.Packet, error) {
 	checkpointInputs := make([]VtxoInput, 0, len(vtxos))
 	checkpointTxs := make([]*psbt.Packet, 0, len(vtxos))
@@ -60,7 +76,10 @@ func BuildTxs(
 		outputAmount += output.Value
 	}
 
-	if inputAmount != outputAmount {
+	if outputAmount > inputAmount {
+		return nil, nil, fmt.Errorf("output amount exceeds input amount")
+	}
+	if !allowFee && inputAmount != outputAmount {
 		return nil, nil, fmt.Errorf("input amount is not equal to output amount")
 	}
 
@@ -68,6 +87,7 @@ func BuildTxs(
 	if err != nil {
 		return nil, nil, err
 	}
+	arkTx.UnsignedTx.TxOut[len(outputs)].Value = inputAmount - outputAmount
 
 	return arkTx, checkpointTxs, nil
 }
@@ -158,8 +178,18 @@ func buildArkTx(vtxos []VtxoInput, outputs []*wire.TxOut) (*psbt.Packet, error) 
 		arkTx.Inputs[i].WitnessUtxo = witnessUtxos[i]
 		arkTx.Inputs[i].TaprootLeafScript = []*psbt.TaprootTapLeafScript{signingTapLeaves[i]}
 
-		if err := txutils.SetArkPsbtField(arkTx, i, txutils.VtxoTaprootTreeField, tapscripts[i]); err != nil {
+		if err := txutils.SetArkPsbtField(
+			arkTx, i, txutils.VtxoTaprootTreeField, tapscripts[i],
+		); err != nil {
 			return nil, err
+		}
+
+		if len(vtxos[i].ConditionWitness) > 0 {
+			if err := txutils.SetArkPsbtField(
+				arkTx, i, txutils.ConditionWitnessField, vtxos[i].ConditionWitness,
+			); err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -229,6 +259,7 @@ func buildCheckpointTx(
 			RevealedScript: collaborativeLeafProof.Script,
 		},
 		RevealedTapscripts: revealedTapscripts,
+		ConditionWitness:   vtxo.ConditionWitness,
 	}
 
 	return checkpointPtx, checkpointInput, nil

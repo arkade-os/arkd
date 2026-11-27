@@ -8,15 +8,15 @@ import (
 	"math"
 	"strings"
 
+	arklib "github.com/arkade-os/arkd/pkg/ark-lib"
 	"github.com/arkade-os/arkd/pkg/ark-lib/txutils"
 	clientlib "github.com/arkade-os/arkd/pkg/client-lib"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/btcutil/psbt"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/txscript"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/psbt/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/input"
 	"github.com/lightningnetwork/lnd/lntypes"
 	log "github.com/sirupsen/logrus"
@@ -57,7 +57,7 @@ func (a UnrollArgs) validate() error {
 		return fmt.Errorf("missing bump address")
 	}
 	netParams := clientlib.ToBitcoinNetwork(a.ServerParams.Network)
-	if _, err := btcutil.DecodeAddress(a.BumpAddr, &netParams); err != nil {
+	if _, err := arklib.DecodeBitcoinAddress(a.BumpAddr, &netParams); err != nil {
 		return fmt.Errorf("invalid bump address")
 	}
 	return nil
@@ -176,10 +176,11 @@ func bumpAnchorTx(
 		return "", "", err
 	}
 
-	fees := uint64(math.Ceil(float64(packageSize) * feeRate))
-	if fees > math.MaxInt64 {
-		return "", "", fmt.Errorf("invalid fee amount %d", fees)
+	feeAmount := math.Ceil(float64(packageSize) * feeRate)
+	if math.IsNaN(feeAmount) || feeAmount < 0 || feeAmount >= float64(math.MaxInt64) {
+		return "", "", fmt.Errorf("invalid fee amount %v", feeAmount)
 	}
+	fees := uint64(feeAmount)
 
 	addr := args.BumpAddr
 	pkScript, err := toOutputScript(addr, args.ServerParams.Network)
@@ -243,7 +244,7 @@ func bumpAnchorTx(
 		return "", "", err
 	}
 
-	ptx.Inputs[0].WitnessUtxo = txutils.AnchorOutput()
+	ptx.Inputs[0].WitnessUtxo = parent.TxOut[anchor.Index]
 
 	for i, utxo := range selectedCoins {
 		pkScript, err := hex.DecodeString(utxo.Script)

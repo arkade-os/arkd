@@ -1,19 +1,40 @@
-.PHONY: \
-	build build-all build-cli build-wallet clean cov \
-	docker-run docker-run-light docker-stop droppg droppgtest \
-	help integrationtest lint migrate pg pgmigrate pgsqlc pgtest \
-	pprof proto proto-lint psql \
-	redis-down redis-test-down redis-test-up redis-up \
-	run run-light run-signer run-simulation run-wallet run-wallet-nosigner \
-	sqlc test test-pkg vet
+.PHONY: buf build build-all build-cli build-signer build-wallet \
+	clean cov docker-run docker-stop droppg droppgtest help \
+	integrationtest lint migrate pg pgtest pprof proto \
+	proto-lint psql redis-down redis-test-down redis-test-up \
+	redis-up run run-signer run-simulation \
+	run-vtxo-chain-simulation run-wallet sqlc test test-pkg vet
 
 define setup_env
     $(eval include $(1))
     $(eval export)
 endef
 
+DOCKER_UP_FLAGS ?= --build
+
+empty :=
+space := $(empty) $(empty)
+
+E2E_SHARD_1 := TestGetAssetQueryChurn TestBan TestEventListenerChurn TestUnauthenticatedCosignerSubmission TestFee TestCollaborativeExit
+E2E_SHARD_2 := TestReactToFraud TestIntent TestUnilateralExit TestDeprecatedSignerKey TestUnrolledVtxoRejoinBatch TestTxListenerChurn TestCollectedFees
+E2E_SHARDED := $(E2E_SHARD_1) $(E2E_SHARD_2)
+e2e_pattern = ^($(subst $(space),|,$(strip $(1))))$$
+
+ARKD_E2E_SHARD ?=
+ifeq ($(ARKD_E2E_SHARD),)
+E2E_SELECT :=
+else ifeq ($(ARKD_E2E_SHARD),1)
+E2E_SELECT := -run '$(call e2e_pattern,$(E2E_SHARD_1))'
+else ifeq ($(ARKD_E2E_SHARD),2)
+E2E_SELECT := -run '$(call e2e_pattern,$(E2E_SHARD_2))'
+else ifeq ($(ARKD_E2E_SHARD),3)
+E2E_SELECT := -skip '$(call e2e_pattern,$(E2E_SHARDED))'
+else
+$(error ARKD_E2E_SHARD must be empty, 1, 2 or 3)
+endif
+
 GOLANGCI_LINT ?= $(shell \
-	echo "docker run --rm -v $$(pwd):/app -w /app golangci/golangci-lint:v2.9.0 golangci-lint"; \
+	echo "docker run --rm -v $$(pwd):/app -w /app golangci/golangci-lint:v2.15.0 golangci-lint"; \
 )
 
 ## buf: create local dockerized buf
@@ -25,7 +46,7 @@ buf:
 ## build: build arkd for your platform
 build:
 	@echo "Building arkd binary..."
-	@bash ./scripts/build-arkd
+	@bash ./scripts/build arkd
 
 ## build-all: build arkd binary for all platforms
 build-all:
@@ -40,7 +61,12 @@ build-cli:
 ## build-wallet: build arkd wallet for your platforms
 build-wallet:
 	@echo "Building arkd wallet binary..."
-	@bash ./scripts/build-arkd-wallet
+	@bash ./scripts/build arkd-wallet
+
+## build-signer: build arkd signer for your platforms
+build-signer:
+	@echo "Building arkd signer binary..."
+	@bash ./scripts/build arkd-signer
 
 ## clean: run go clean
 clean:
@@ -56,13 +82,7 @@ cov:
 ## docker-run: start docker test environment with postgres
 docker-run:
 	@echo "Running dockerized arkd and arkd wallet in test mode on regtest with postgres..."
-	@set -a && . envs/arkd.dev.docker.env && set +a && \
-		docker compose -f docker-compose.regtest.yml up --build -d
-
-## docker-run-light: start docker test environment with sqlite/badger/inmemory
-docker-run-light:
-	@echo "Running dockerized arkd and arkd wallet in test mode on regtest (light mode)..."
-	@docker compose -f docker-compose.regtest.yml up --build -d
+	@docker compose -f docker-compose.regtest.yml up $(DOCKER_UP_FLAGS) -d
 
 ## docker-stop: tear down docker test environment
 docker-stop:
@@ -86,31 +106,36 @@ help:
 	@echo "Usage: \n"
 	@sed -n 's/^##//p' ${MAKEFILE_LIST} | column -t -s ':' |  sed -e 's/^/ /'
 
-## integrationtest: run integration tests
+## integrationtest: run integration tests (ARKD_E2E_SHARD=1|2|3 runs one CI shard)
 integrationtest:
 	@echo "Running integration tests..."
-	@go test -v -count 1 -timeout 3600s github.com/arkade-os/arkd/internal/test/e2e
+	@go test -v -count 1 -timeout 3600s $(E2E_SELECT) github.com/arkade-os/arkd/internal/test/e2e
+
+## check-e2e-shards: check that the e2e shard lists name existing tests once
+check-e2e-shards:
+	@dupes=$$(printf '%s\n' $(E2E_SHARDED) | sort | uniq -d); \
+	if [ -n "$$dupes" ]; then echo "Listed in more than one shard: $$dupes"; exit 1; fi; \
+	for t in $(E2E_SHARDED); do \
+		grep -q "^func $$t(" internal/test/e2e/*_test.go || { echo "Unknown e2e test in shard list: $$t"; exit 1; }; \
+	done; \
+	echo "e2e shard lists OK"
 
 ## lint: lint codebase
 lint:
 	@echo "Linting code..."
 	@$(GOLANGCI_LINT) run --fix --tests=false
 
-## migrate: create sqlite migration file(eg. make FILE=init mig_file)
-migrate:
-	@docker run --rm -v ./internal/infrastructure/db/sqlite/migration:/migration migrate/migrate create -ext sql -dir /migration $(FILE)
-
 ## pg: start postgres db inside docker container
 pg:
 	@echo "Starting postgres db..."
 	@docker compose -f docker-compose.regtest.yml up -d pg
 
-## pgmigrate: create pg migration file (e.g. make FILE=init pgmigrate)
-pgmigrate:
+## migrate: create pg migration file (e.g. make FILE=init migrate)
+migrate:
 	@docker run --rm -v ./internal/infrastructure/db/postgres/migration:/migration migrate/migrate create -ext sql -dir /migration $(FILE)
 
-## pgsqlc: compile sql queries for postgres
-pgsqlc:
+## sqlc: compile sql queries for postgres
+sqlc:
 	@docker run --rm -v ./internal/infrastructure/db/postgres:/src -w /src sqlc/sqlc:1.30.0 generate
 
 ## pgtest: start postgres db inside docker container
@@ -168,18 +193,11 @@ run: clean pg redis-up
 	$(call setup_env, envs/arkd.dev.env)
 	@go run ./cmd/arkd
 
-## run-light: run arkd in light mode
-run-light: clean
-	@echo "Running arkd in light mode on regtest"
-	$(call setup_env, envs/arkd.light.env)
-	@go run ./cmd/arkd
-
-## run-signer: run arkd wallet as signer without a wallet
+## run-signer: run arkd-signer in dev mode
 run-signer:
-	@echo "Running signer in dev mode"
-	@docker compose -f docker-compose.regtest.yml up -d pg nbxplorer
+	@echo "Running arkd-signer in dev mode"
 	$(call setup_env, envs/signer.dev.env)
-	@go run ./cmd/arkd-wallet
+	@go run ./cmd/arkd-signer
 
 ## run-simulation: run the multi-VTXO batch settlement test
 ## Usage: make run-simulation [CLIENTS=n]
@@ -190,7 +208,7 @@ run-simulation:
 	@echo "Stopping any existing Docker environment..."
 	@docker compose -f docker-compose.regtest.yml down -v 2>/dev/null || true
 	@echo "Starting Docker environment..."
-	@ARKD_SESSION_DURATION=60 docker compose -f docker-compose.regtest.yml up --build -d
+	@ARKD_SESSION_DURATION=60 docker compose -f docker-compose.regtest.yml up $(DOCKER_UP_FLAGS) -d
 	@echo "Waiting for services to start..."
 	@sleep 30
 	@bash -c '\
@@ -206,13 +224,13 @@ run-simulation:
 ## run-vtxo-chain-simulation: run the vtxo chain smoke test
 ## Usage: make run-vtxo-chain-simulation [CHAIN_LENGTH=n]
 # Examples:
-#   make run-vtxo-chain-simulation                  # Default: 50 chained offchain txs 
+#   make run-vtxo-chain-simulation                  # Default: 50 chained offchain txs
 #   make run-vtxo-chain-simulation CHAIN_LENGTH=100       # 100 chained offchain txs
 run-vtxo-chain-simulation:
 	@echo "Stopping any existing Docker environment..."
 	@docker compose -f docker-compose.regtest.yml down -v 2>/dev/null || true
 	@echo "Starting Docker environment..."
-	@ARKD_VTXO_TREE_EXPIRY=500 docker compose -f docker-compose.regtest.yml up --build -d
+	@ARKD_VTXO_TREE_EXPIRY=500 docker compose -f docker-compose.regtest.yml up $(DOCKER_UP_FLAGS) -d
 	@echo "Waiting for services to start..."
 	@sleep 30
 	@bash -c '\
@@ -222,24 +240,12 @@ run-vtxo-chain-simulation:
 	'
 	@echo "Test completed."
 
-## run-wallet: run arkd wallet based on nbxplorer in dev mode on regtest with a pre-loaded signer private key
+## run-wallet: run arkd wallet based on nbxplorer in dev mode on regtest
 run-wallet:
-	@echo "Running arkd wallet in dev mode with NBXplorer on regtest with pre-loaded signer private key..."
+	@echo "Running arkd wallet in dev mode with NBXplorer on regtest..."
 	@docker compose -f docker-compose.regtest.yml up -d pg nbxplorer
 	$(call setup_env, envs/arkd-wallet.regtest.env)
 	@go run ./cmd/arkd-wallet
-
-## run-wallet-nosigner: run arkd wallet based on nbxplorer in dev mode on regtest without a pre-loaded signer private key
-run-wallet-nosigner:
-	@echo "Running arkd wallet in dev mode with NBXplorer on regtest..."
-	@docker compose -f docker-compose.regtest.yml up -d pg nbxplorer
-	$(call setup_env, envs/arkd-wallet-nosigner.regtest.env)
-	@go run ./cmd/arkd-wallet
-
-## sqlc: compile sql queries for sqlite
-sqlc:
-	@echo "gen sql..."
-	@docker run --rm -v ./internal/infrastructure/db/sqlite:/src -w /src sqlc/sqlc:1.30.0 generate
 
 ## test: run unit tests
 test: pgtest redis-test-up

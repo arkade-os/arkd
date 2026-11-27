@@ -17,8 +17,9 @@ import (
 	"github.com/arkade-os/arkd/pkg/ark-lib/tree"
 	"github.com/arkade-os/arkd/pkg/ark-lib/txutils"
 	"github.com/btcsuite/btcd/btcec/v2"
-	"github.com/btcsuite/btcd/btcutil/psbt"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/btcec/v2/schnorr"
+	"github.com/btcsuite/btcd/psbt/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
@@ -198,6 +199,31 @@ func TestBuildCommitmentTx(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("onchain only intent gets no leaf", func(t *testing.T) {
+		f := fixtures.Valid[0]
+		intents := append(domain.Intents{}, f.Intents...)
+		intents = append(intents, domain.Intent{
+			Id: "onchain-only",
+			Inputs: []domain.Vtxo{{
+				Outpoint: domain.Outpoint{Txid: randomHex(32), VOut: 0},
+				Amount:   21100,
+			}},
+			Receivers: []domain.Receiver{{
+				OnchainAddress: "bc1p54849jyr65wv5k64mn0qcjh5tmkpa6rpnatnqdvpg2cn4p9xcwgqflzdxh",
+				Amount:         21000,
+			}},
+		})
+
+		w, _ := newCoinSelectingWallet(selectionChange, estimatedFee)
+		builder := txbuilder.NewTxBuilder(w, nil, arklib.Bitcoin)
+
+		_, vtxoTree, _, _, err := builder.BuildCommitmentTx(
+			pubkey, intents, nil, newCosignerKeys(t, len(intents)), vtxoTreeExpiry,
+		)
+		require.NoError(t, err)
+		require.Len(t, vtxoTree.Leaves(), f.ExpectedNumOfLeaves)
+	})
 }
 
 // TestBuildCommitmentTxUsesVtxoTreeExpiryArg pins that the vtxoTreeExpiry argument is what gets
@@ -343,6 +369,26 @@ func TestVerifyVtxoTapscriptSigs(t *testing.T) {
 			corrupted := append(append([]byte{}, setup.cbBytes...), fakeNode...)
 			_, _, err = builder.VerifyVtxoTapscriptSigs(encodeTx(t, buildTx(t, setup, corrupted)), false)
 			require.Error(t, err)
+		})
+
+		t.Run("tampered internal key in control block", func(t *testing.T) {
+			// The merkle path and both signatures still check out: only consensus would
+			// notice the output key it rebuilds from this control block is another one.
+			otherKey, err := btcec.NewPrivateKey()
+			require.NoError(t, err)
+
+			setup := newTwoKeyVtxoSetup(t, signerKey)
+			corrupted := make([]byte, len(setup.cbBytes))
+			copy(corrupted, setup.cbBytes)
+			copy(corrupted[1:33], schnorr.SerializePubKey(otherKey.PubKey()))
+
+			packet := buildTx(t, setup, corrupted)
+			sig1 := makeVtxoSig(t, setup.closureKey, packet, setup.leaf)
+			sig2 := makeVtxoSig(t, setup.signerKey, packet, setup.leaf)
+			packet.Inputs[0].TaprootScriptSpendSig = []*psbt.TaprootScriptSpendSig{sig1, sig2}
+
+			_, _, err = builder.VerifyVtxoTapscriptSigs(encodeTx(t, packet), true)
+			require.ErrorContains(t, err, "internal key")
 		})
 
 		t.Run("invalid signature", func(t *testing.T) {

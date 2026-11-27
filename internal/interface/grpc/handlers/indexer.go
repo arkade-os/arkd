@@ -17,9 +17,9 @@ import (
 	"github.com/arkade-os/arkd/pkg/ark-lib/intent"
 	arkdErrors "github.com/arkade-os/arkd/pkg/errors"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
-	"github.com/btcsuite/btcd/btcutil/psbt"
-	"github.com/btcsuite/btcd/txscript"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/psbt/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/google/uuid"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -30,6 +30,14 @@ const (
 	// so the offset computed downstream can never wrap.
 	maxPageRequestSize  = 1000
 	maxPageRequestIndex = 1_000_000
+
+	// Caps on the GetVtxos filter sets. They match the chunk sizes the client
+	// splits its filter sets into (maxPageSize and maxAssetIdsPerRequest in
+	// pkg/client-lib/indexer). Asset ids are capped lower because each one reads
+	// the asset's whole history.
+	maxOutpointsPerRequest = 1000
+	maxScriptsPerRequest   = 1000
+	maxAssetIdsPerRequest  = 10
 )
 
 type indexerService struct {
@@ -62,9 +70,9 @@ func NewIndexerService(
 func (e *indexerService) GetAsset(ctx context.Context, request *arkv1.GetAssetRequest) (
 	*arkv1.GetAssetResponse, error,
 ) {
-	assetId := request.GetAssetId()
-	if assetId == "" {
-		return nil, status.Errorf(codes.InvalidArgument, "missing asset id")
+	assetId, err := parseAssetId(request.GetAssetId())
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
 	assets, err := e.indexerSvc.GetAsset(ctx, assetId)
@@ -247,6 +255,16 @@ func (e *indexerService) GetVtxos(
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
+	if len(request.GetScripts()) > maxScriptsPerRequest {
+		return nil, filterLimitErr("scripts", len(request.GetScripts()), maxScriptsPerRequest)
+	}
+	if len(request.GetOutpoints()) > maxOutpointsPerRequest {
+		return nil, filterLimitErr("outpoints", len(request.GetOutpoints()), maxOutpointsPerRequest)
+	}
+	if len(request.GetAssetIds()) > maxAssetIdsPerRequest {
+		return nil, filterLimitErr("asset_ids", len(request.GetAssetIds()), maxAssetIdsPerRequest)
+	}
+
 	pubkeys := make([]string, 0, len(request.GetScripts()))
 	for _, script := range request.GetScripts() {
 		if err := parseScript(script); err != nil {
@@ -260,12 +278,30 @@ func (e *indexerService) GetVtxos(
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
-	if len(outpoints) == 0 && len(pubkeys) == 0 {
-		return nil, status.Error(codes.InvalidArgument, "missing outpoints or scripts filter")
+	assetIds := make([]string, 0, len(request.GetAssetIds()))
+	for _, assetId := range request.GetAssetIds() {
+		parsed, err := parseAssetId(assetId)
+		if err != nil {
+			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
+		assetIds = append(assetIds, parsed)
 	}
-	if len(outpoints) > 0 && len(pubkeys) > 0 {
+
+	filtersSet := 0
+	for _, isSet := range []bool{len(outpoints) > 0, len(pubkeys) > 0, len(assetIds) > 0} {
+		if isSet {
+			filtersSet++
+		}
+	}
+	if filtersSet == 0 {
 		return nil, status.Error(
-			codes.InvalidArgument, "outpoints and scripts filters are mutually exclusive",
+			codes.InvalidArgument, "missing outpoints, scripts or asset_ids filter",
+		)
+	}
+	if filtersSet > 1 {
+		return nil, status.Error(
+			codes.InvalidArgument,
+			"outpoints, scripts and asset_ids filters are mutually exclusive",
 		)
 	}
 
@@ -275,9 +311,8 @@ func (e *indexerService) GetVtxos(
 	pendingOnly := request.GetPendingOnly()
 	renewableOnly := request.GetRenewableOnly()
 
-	var resp *application.GetVtxosResp
-
-	if len(pubkeys) > 0 {
+	var after, before int64
+	if len(pubkeys) > 0 || len(assetIds) > 0 {
 		// Validate filters
 		// TODO: get rid of this and move to oneof in the protos
 		options := []bool{spendableOnly, spentOnly, recoverableOnly, pendingOnly, renewableOnly}
@@ -295,11 +330,15 @@ func (e *indexerService) GetVtxos(
 			)
 		}
 
-		after, before, err := parseTimeRange(request.GetAfter(), request.GetBefore())
+		after, before, err = parseTimeRange(request.GetAfter(), request.GetBefore())
 		if err != nil {
 			return nil, status.Error(codes.InvalidArgument, err.Error())
 		}
+	}
 
+	var resp *application.GetVtxosResp
+
+	if len(pubkeys) > 0 {
 		resp, err = e.indexerSvc.GetVtxos(
 			ctx, pubkeys, spendableOnly, spentOnly, recoverableOnly,
 			pendingOnly, renewableOnly, after, before, page,
@@ -310,6 +349,12 @@ func (e *indexerService) GetVtxos(
 	}
 	if len(outpoints) > 0 {
 		resp, err = e.indexerSvc.GetVtxosByOutpoint(ctx, outpoints, page)
+	}
+	if len(assetIds) > 0 {
+		resp, err = e.indexerSvc.GetVtxosByAssets(
+			ctx, assetIds, spendableOnly, spentOnly, recoverableOnly,
+			pendingOnly, renewableOnly, after, before, page,
+		)
 	}
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
@@ -459,9 +504,11 @@ func (h *indexerService) GetSubscription(
 	if isNew {
 		// New single-connection flow: create subscription inline.
 		subscriptionId = uuid.NewString()
-		h.scriptSubsHandler.pushListener(
+		if err := h.scriptSubsHandler.pushListener(
 			newListener[*arkv1.GetSubscriptionResponse](subscriptionId, nil),
-		)
+		); err != nil {
+			return err
+		}
 		reconnectWindow = 0
 	}
 
@@ -469,7 +516,7 @@ func (h *indexerService) GetSubscription(
 	// it forces any previous streams attached to the same subscriptinId to be closed
 	listener, att, err := h.scriptSubsHandler.attach(subscriptionId)
 	if err != nil {
-		return subscriptionErr(subscriptionId, err)
+		return err
 	}
 	// On exit, release our hold: the subscription survives for reconnectWindow.
 	defer h.scriptSubsHandler.release(subscriptionId, att, reconnectWindow)
@@ -584,6 +631,71 @@ func (h *indexerService) UpdateSubscription(
 	return &arkv1.UpdateSubscriptionResponse{}, nil
 }
 
+func (h *indexerService) GetUtxos(
+	ctx context.Context, req *arkv1.GetUtxosRequest,
+) (*arkv1.GetUtxosResponse, error) {
+	page, err := parsePage(req.GetPage())
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+
+	if len(req.GetScripts()) > maxScriptsPerRequest {
+		return nil, filterLimitErr("scripts", len(req.GetScripts()), maxScriptsPerRequest)
+	}
+	if len(req.GetOutpoints()) > maxOutpointsPerRequest {
+		return nil, filterLimitErr("outpoints", len(req.GetOutpoints()), maxOutpointsPerRequest)
+	}
+
+	pubkeys := make([]string, 0, len(req.GetScripts()))
+	for _, script := range req.GetScripts() {
+		if err := parseScript(script); err != nil {
+			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
+		pubkeys = append(pubkeys, script[4:]) // drop 2 opcodes bytes
+	}
+
+	outpoints, err := parseOutpoints(req.GetOutpoints())
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+
+	if len(outpoints) == 0 && len(pubkeys) == 0 {
+		return nil, status.Error(
+			codes.InvalidArgument, "missing filter: provide either outpoints or scripts",
+		)
+	}
+	if len(outpoints) > 0 && len(pubkeys) > 0 {
+		return nil, status.Error(
+			codes.InvalidArgument, "outpoints and scripts filters are mutually exclusive",
+		)
+	}
+
+	var resp *application.GetUtxosResp
+
+	if len(pubkeys) > 0 {
+		resp, err = h.indexerSvc.GetUtxos(ctx, pubkeys, page)
+		if err != nil {
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+	}
+	if len(outpoints) > 0 {
+		resp, err = h.indexerSvc.GetUtxosByOutpoint(ctx, outpoints, page)
+		if err != nil {
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+	}
+
+	utxos := make([]*arkv1.IndexerUtxo, 0, len(resp.Utxos))
+	for _, utxo := range resp.Utxos {
+		utxos = append(utxos, newIndexerUtxo(utxo))
+	}
+
+	return &arkv1.GetUtxosResponse{
+		Utxos: utxos,
+		Page:  protoPage(resp.Page),
+	}, nil
+}
+
 // applyFilter applies the expressions and script mutations carried by a
 // SubscriptionFilter. Expressions are always overwritten as a whole
 // (including with an empty list, which clears them). Scripts are mutated
@@ -602,10 +714,10 @@ func (h *indexerService) applyFilter(
 	exprs := filter.GetExpressions()
 	scripts := filter.GetScripts()
 
-	// Validate all inputs upfront before any mutation. A bad expression is
-	// returned as the structured INVALID_TX_FILTER code. Cap enforcement on
-	// the compiled set is the broker's responsibility (see installTxFilters
-	// below) and surfaces as the structured TX_FILTERS_LIMIT_EXCEEDED code.
+	if len(exprs) > MaxTxFiltersPerListener {
+		return txFiltersLimitErr(subscriptionID, len(exprs))
+	}
+
 	compiledExprs, err := compileTxFilters(exprs)
 	if err != nil {
 		return err
@@ -629,21 +741,12 @@ func (h *indexerService) applyFilter(
 
 	// Mutate: expressions first (literal overwrite), then scripts.
 	if err := h.scriptSubsHandler.installTxFilters(subscriptionID, compiledExprs); err != nil {
-		if errors.Is(err, ErrTxFiltersLimitExceeded) {
-			return arkdErrors.TX_FILTERS_LIMIT_EXCEEDED.
-				New("%s", err.Error()).
-				WithMetadata(arkdErrors.TxFiltersLimitMetadata{
-					SubscriptionId: subscriptionID,
-					MaxTxFilters:   MaxTxFiltersPerListener,
-					GotTxFilters:   len(compiledExprs),
-				})
-		}
-		return subscriptionErr(subscriptionID, err)
+		return err
 	}
 
 	if len(parsedAdd) > 0 {
 		if err := h.scriptSubsHandler.addTopics(subscriptionID, parsedAdd); err != nil {
-			return subscriptionErr(subscriptionID, err)
+			return err
 		}
 	}
 
@@ -654,12 +757,12 @@ func (h *indexerService) applyFilter(
 	switch {
 	case len(parsedRemove) > 0:
 		if err := h.scriptSubsHandler.removeTopics(subscriptionID, parsedRemove); err != nil {
-			return subscriptionErr(subscriptionID, err)
+			return err
 		}
 	case len(parsedAdd) == 0:
 		// Both add and remove empty: mirror UnsubscribeForScripts and clear all.
 		if err := h.scriptSubsHandler.removeAllTopics(subscriptionID); err != nil {
-			return subscriptionErr(subscriptionID, err)
+			return err
 		}
 	}
 
@@ -678,7 +781,7 @@ func (h *indexerService) UnsubscribeForScripts(
 	if len(scripts) == 0 {
 		// remove all topics
 		if err := h.scriptSubsHandler.removeAllTopics(subscriptionId); err != nil {
-			return nil, subscriptionErr(subscriptionId, err)
+			return nil, err
 		}
 		// Only tear down the listener if no tx filters remain on it, otherwise
 		// tx-only subscriptions would be silently dropped.
@@ -689,26 +792,10 @@ func (h *indexerService) UnsubscribeForScripts(
 	}
 
 	if err := h.scriptSubsHandler.removeTopics(subscriptionId, scripts); err != nil {
-		return nil, subscriptionErr(subscriptionId, err)
+		return nil, err
 	}
 
 	return &arkv1.UnsubscribeForScriptsResponse{}, nil
-}
-
-// subscriptionErr maps an error returned by the script-subscription broker
-// onto the error surfaced to the client. A missing subscription becomes the
-// structured SUBSCRIPTION_NOT_FOUND code (gRPC NotFound); any other error is
-// reported as Internal. The message keeps the legacy
-// "subscription <id> not found" phrasing so SDKs that still match on the error
-// string keep detecting stale subscriptions (see ts-sdk#600), while the
-// structured code lets clients detect it without parsing the message.
-func subscriptionErr(id string, err error) error {
-	if errors.Is(err, ErrSubscriptionNotFound) {
-		return arkdErrors.SUBSCRIPTION_NOT_FOUND.
-			New("subscription %s not found", id).
-			WithMetadata(arkdErrors.SubscriptionMetadata{SubscriptionId: id})
-	}
-	return status.Error(codes.Internal, err.Error())
 }
 
 func (h *indexerService) SubscribeForScripts(
@@ -726,12 +813,14 @@ func (h *indexerService) SubscribeForScripts(
 
 		listener := newListener[*arkv1.GetSubscriptionResponse](subscriptionId, scripts)
 
-		h.scriptSubsHandler.pushListener(listener)
+		if err := h.scriptSubsHandler.pushListener(listener); err != nil {
+			return nil, err
+		}
 		h.scriptSubsHandler.startTimeout(subscriptionId, h.subscriptionTimeoutDuration)
 	} else {
 		// update listener topic
 		if err := h.scriptSubsHandler.addTopics(subscriptionId, scripts); err != nil {
-			return nil, subscriptionErr(subscriptionId, err)
+			return nil, err
 		}
 	}
 	return &arkv1.SubscribeForScriptsResponse{
@@ -876,6 +965,34 @@ func parseTxid(txid string) (string, error) {
 		return "", fmt.Errorf("invalid txid length")
 	}
 	return txid, nil
+}
+
+func filterLimitErr(filter string, got, limit int) error {
+	return arkdErrors.QUERY_FILTER_LIMIT_EXCEEDED.
+		New("too many %s in filter: %d, max %d", filter, got, limit).
+		WithMetadata(arkdErrors.QueryFilterLimitMetadata{
+			Filter:   filter,
+			MaxItems: limit,
+			GotItems: got,
+		})
+}
+
+// parseAssetId returns the id in the lowercase hex form assets are stored under.
+func parseAssetId(assetId string) (string, error) {
+	if len(assetId) <= 0 {
+		return "", fmt.Errorf("missing asset id")
+	}
+	// TODO: move this check to asset.newAssetIdFromReader.
+	if len(assetId) != asset.ASSET_ID_SIZE*2 {
+		return "", fmt.Errorf(
+			"invalid asset id length: got %d bytes, want %d", len(assetId)/2, asset.ASSET_ID_SIZE,
+		)
+	}
+	parsed, err := asset.NewAssetIdFromString(assetId)
+	if err != nil {
+		return "", err
+	}
+	return parsed.String(), nil
 }
 
 func parseOutpoints(outpoints []string) ([]application.Outpoint, error) {
@@ -1046,4 +1163,21 @@ func parseIndexerIntent(i *arkv1.IndexerIntent) (*application.Intent, error) {
 		return nil, err
 	}
 	return &application.Intent{Proof: proof, Message: message}, nil
+}
+
+func newIndexerUtxo(utxo domain.Utxo) *arkv1.IndexerUtxo {
+	return &arkv1.IndexerUtxo{
+		Outpoint: &arkv1.IndexerOutpoint{
+			Txid: utxo.Txid,
+			Vout: utxo.VOut,
+		},
+		BroadcastedAt: utxo.CreatedAt,
+		Amount:        utxo.Amount,
+		Script:        toP2TR(utxo.PubKey),
+		Spend: &arkv1.IndexerUtxoSpend{
+			Txid:              utxo.Spend.Txid,
+			ConfirmedAtTime:   utxo.Spend.ConfirmedAtTime,
+			ConfirmedAtHeight: utxo.Spend.ConfirmedAtHeight,
+		},
+	}
 }

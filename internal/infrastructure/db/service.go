@@ -8,79 +8,65 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/arkade-os/arkd/internal/core/domain"
 	"github.com/arkade-os/arkd/internal/core/ports"
-	badgerdb "github.com/arkade-os/arkd/internal/infrastructure/db/badger"
 	pgdb "github.com/arkade-os/arkd/internal/infrastructure/db/postgres"
-	sqlitedb "github.com/arkade-os/arkd/internal/infrastructure/db/sqlite"
 	"github.com/arkade-os/arkd/pkg/ark-lib/asset"
 	"github.com/arkade-os/arkd/pkg/ark-lib/extension"
 	"github.com/arkade-os/arkd/pkg/ark-lib/script"
 	"github.com/arkade-os/arkd/pkg/ark-lib/tree"
 	"github.com/arkade-os/arkd/pkg/ark-lib/txutils"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
+	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/golang-migrate/migrate/v4"
 	migratepg "github.com/golang-migrate/migrate/v4/database/postgres"
-	sqlitemigrate "github.com/golang-migrate/migrate/v4/database/sqlite"
 	_ "github.com/golang-migrate/migrate/v4/source/file"
 	"github.com/golang-migrate/migrate/v4/source/iofs"
 	log "github.com/sirupsen/logrus"
 )
 
-//go:embed sqlite/migration/*
-var migrations embed.FS
-
 //go:embed postgres/migration/*
 var pgMigration embed.FS
 
-var arkRepo badgerdb.ArkRepository
-
 var (
 	eventStoreTypes = map[string]func(...interface{}) (domain.EventRepository, error){
-		"badger":   badgerdb.NewEventRepository,
 		"postgres": pgdb.NewEventRepository,
 	}
 	roundStoreTypes = map[string]func(...interface{}) (domain.RoundRepository, error){
-		"badger":   newBadgerRoundRepository,
-		"sqlite":   sqlitedb.NewRoundRepository,
 		"postgres": pgdb.NewRoundRepository,
 	}
 	vtxoStoreTypes = map[string]func(...interface{}) (domain.VtxoRepository, error){
-		"badger":   badgerdb.NewVtxoRepository,
-		"sqlite":   sqlitedb.NewVtxoRepository,
 		"postgres": pgdb.NewVtxoRepository,
 	}
+	utxoStoreTypes = map[string]func(...interface{}) (domain.UtxoRepository, error){
+		"postgres": pgdb.NewUtxoRepository,
+	}
 	offchainTxStoreTypes = map[string]func(...interface{}) (domain.OffchainTxRepository, error){
-		"badger":   newBadgerOffchainTxRepository,
-		"sqlite":   sqlitedb.NewOffchainTxRepository,
 		"postgres": pgdb.NewOffchainTxRepository,
 	}
 	convictionStoreTypes = map[string]func(...interface{}) (domain.ConvictionRepository, error){
-		"badger":   badgerdb.NewConvictionRepository,
-		"sqlite":   sqlitedb.NewConvictionRepository,
 		"postgres": pgdb.NewConvictionRepository,
 	}
 	assetStoreTypes = map[string]func(...interface{}) (domain.AssetRepository, error){
-		"sqlite":   sqlitedb.NewAssetRepository,
-		"badger":   badgerdb.NewAssetRepository,
 		"postgres": pgdb.NewAssetRepository,
 	}
 	settingsStoreTypes = map[string]func(...interface{}) (domain.SettingsRepository, error){
-		"badger":   badgerdb.NewSettingsRepository,
-		"sqlite":   sqlitedb.NewSettingsRepository,
 		"postgres": pgdb.NewSettingsRepository,
 	}
 	markerStoreTypes = map[string]func(...interface{}) (domain.MarkerRepository, error){
-		"badger":   badgerdb.NewMarkerRepository,
-		"sqlite":   sqlitedb.NewMarkerRepository,
 		"postgres": pgdb.NewMarkerRepository,
 	}
 )
 
-const sqliteDbFile = "sqlite.db"
+const (
+	// projectionsShutdownTimeout bounds how long Close waits for in-flight
+	// projection updates. Long enough for the store writes of one update to
+	// finish, short enough that a wedged update cannot hold the process open.
+	projectionsShutdownTimeout = 30 * time.Second
+)
 
 type ServiceConfig struct {
 	EventStoreType string
@@ -98,6 +84,7 @@ type service struct {
 	eventStore             domain.EventRepository
 	roundStore             domain.RoundRepository
 	vtxoStore              domain.VtxoRepository
+	utxoStore              domain.UtxoRepository
 	markerStore            domain.MarkerRepository
 	offchainTxStore        domain.OffchainTxRepository
 	convictionStore        domain.ConvictionRepository
@@ -106,6 +93,13 @@ type service struct {
 	txDecoder              ports.TxDecoder
 	batchEventHandler      *updateHandler[domain.Round]
 	offchainTxEventHandler *updateHandler[domain.OffchainTx]
+	onchainTxEventHandler  *updateHandler[domain.OnchainTx]
+
+	// projections counts the updates in flight, the subscriber dispatches they
+	// spawn and Reconcile, so Close can wait for them instead of closing a store one
+	// of them is still writing to.
+	projections sync.WaitGroup
+	closeOnce   sync.Once
 }
 
 func NewService(config ServiceConfig, txDecoder ports.TxDecoder) (ports.RepoManager, error) {
@@ -120,6 +114,10 @@ func NewService(config ServiceConfig, txDecoder ports.TxDecoder) (ports.RepoMana
 	vtxoStoreFactory, ok := vtxoStoreTypes[config.DataStoreType]
 	if !ok {
 		return nil, fmt.Errorf("vtxo store type not supported")
+	}
+	utxoStoreFactory, ok := utxoStoreTypes[config.DataStoreType]
+	if !ok {
+		return nil, fmt.Errorf("utxo store type not supported")
 	}
 	offchainTxStoreFactory, ok := offchainTxStoreTypes[config.DataStoreType]
 	if !ok {
@@ -144,19 +142,14 @@ func NewService(config ServiceConfig, txDecoder ports.TxDecoder) (ports.RepoMana
 	var eventStore domain.EventRepository
 	var roundStore domain.RoundRepository
 	var vtxoStore domain.VtxoRepository
+	var utxoStore domain.UtxoRepository
 	var markerStore domain.MarkerRepository
 	var offchainTxStore domain.OffchainTxRepository
 	var convictionStore domain.ConvictionRepository
 	var assetStore domain.AssetRepository
 	var settingsStore domain.SettingsRepository
-	var err error
 
 	switch config.EventStoreType {
-	case "badger":
-		eventStore, err = eventStoreFactory(config.EventStoreConfig...)
-		if err != nil {
-			return nil, fmt.Errorf("failed to open event store: %s", err)
-		}
 	case "postgres":
 		if len(config.EventStoreConfig) != 3 {
 			return nil, fmt.Errorf("invalid data store config for postgres")
@@ -191,78 +184,6 @@ func NewService(config ServiceConfig, txDecoder ports.TxDecoder) (ports.RepoMana
 	}
 
 	switch config.DataStoreType {
-	case "badger":
-		roundStore, err = roundStoreFactory(config.DataStoreConfig...)
-		if err != nil {
-			return nil, fmt.Errorf("failed to open round store: %s", err)
-		}
-		arkStore := roundStore.(badgerdb.ArkRepository).Store()
-		vtxoStoreConfig := append(config.DataStoreConfig, arkStore)
-		vtxoStore, err = vtxoStoreFactory(vtxoStoreConfig...)
-		if err != nil {
-			return nil, fmt.Errorf("failed to open vtxo store: %s", err)
-		}
-		offchainTxStore, err = offchainTxStoreFactory(config.DataStoreConfig...)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create offchain tx store: %w", err)
-		}
-		convictionStore, err = convictionStoreFactory(config.DataStoreConfig...)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create conviction store: %w", err)
-		}
-		assetStoreConfig := append(config.DataStoreConfig, vtxoStore)
-		assetStore, err = assetStoreFactory(assetStoreConfig...)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create asset store: %w", err)
-		}
-		settingsStore, err = settingsStoreFactory(config.DataStoreConfig...)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create settings store: %w", err)
-		}
-		// Badger has no legacy SQL tables, so its seed is just the config
-		// defaults when the store is empty (no backfill).
-		existingSettings, err := settingsStore.Get(context.Background())
-		if err != nil {
-			return nil, fmt.Errorf("failed to read settings for seed: %w", err)
-		}
-		if existingSettings == nil {
-			if err := settingsStore.Upsert(
-				context.Background(), config.Settings, nil,
-			); err != nil {
-				return nil, fmt.Errorf("failed to seed settings: %w", err)
-			}
-		}
-		// Pass the vtxo store to the marker repository so they share the same data
-		badgerVtxoRepo, ok := vtxoStore.(*badgerdb.VtxoRepository)
-		if !ok {
-			return nil, fmt.Errorf("failed to get badger vtxo repository")
-		}
-		markerConfig := make(
-			[]interface{},
-			len(config.DataStoreConfig),
-			len(config.DataStoreConfig)+1,
-		)
-		copy(markerConfig, config.DataStoreConfig)
-		markerConfig = append(markerConfig, badgerVtxoRepo.GetStore())
-		markerStore, err = markerStoreFactory(markerConfig...)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create marker store: %w", err)
-		}
-		// Badger has no SQL migration path, so rebuild the vtxo marker DAG here
-		// on startup. The internal completion-latch guard makes this a cheap
-		// no-op after the first successful run.
-		markerAccessor, ok := markerStore.(badgerdb.MarkerStoreAccessor)
-		if !ok {
-			return nil, fmt.Errorf("failed to get badger marker store accessor")
-		}
-		if err := badgerdb.BackfillVtxoMarkers(
-			context.Background(),
-			badgerVtxoRepo.GetStore(),
-			markerAccessor.GetMarkerStore(),
-		); err != nil {
-			return nil, fmt.Errorf("failed to backfill vtxo markers: %w", err)
-		}
-
 	case "postgres":
 		if len(config.DataStoreConfig) != 3 {
 			return nil, fmt.Errorf("invalid data store config for postgres")
@@ -332,6 +253,10 @@ func NewService(config ServiceConfig, txDecoder ports.TxDecoder) (ports.RepoMana
 		if err != nil {
 			return nil, fmt.Errorf("failed to open vtxo store: %s", err)
 		}
+		utxoStore, err = utxoStoreFactory(db)
+		if err != nil {
+			return nil, fmt.Errorf("failed to open utxo store: %s", err)
+		}
 
 		offchainTxStore, err = offchainTxStoreFactory(db)
 		if err != nil {
@@ -354,95 +279,13 @@ func NewService(config ServiceConfig, txDecoder ports.TxDecoder) (ports.RepoMana
 			return nil, fmt.Errorf("failed to create marker store: %w", err)
 		}
 
-	case "sqlite":
-		if len(config.DataStoreConfig) != 1 {
-			return nil, fmt.Errorf("invalid data store config")
-		}
-
-		baseDir, ok := config.DataStoreConfig[0].(string)
-		if !ok {
-			return nil, fmt.Errorf("invalid base directory")
-		}
-
-		dbFile := filepath.Join(baseDir, sqliteDbFile)
-		db, err := sqlitedb.OpenDb(
-			dbFile,
-			sqlitedb.WithJournalModeWAL(),
-			sqlitedb.WithBusyTimeout(5*time.Second),
-		)
-		if err != nil {
-			return nil, fmt.Errorf("failed to open db: %s", err)
-		}
-
-		driver, err := sqlitemigrate.WithInstance(db.Write(), &sqlitemigrate.Config{})
-		if err != nil {
-			return nil, fmt.Errorf("failed to init driver: %s", err)
-		}
-
-		source, err := iofs.New(migrations, "sqlite/migration")
-		if err != nil {
-			return nil, fmt.Errorf("failed to embed migrations: %s", err)
-		}
-
-		m, err := migrate.NewWithInstance("iofs", source, "arkdb", driver)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create migration instance: %s", err)
-		}
-
-		err = handleIntentTxidMigration(m, db.Write(), config.DataStoreType)
-		if err != nil {
-			return nil, fmt.Errorf("failed to handle intent txid migration: %w", err)
-		}
-
-		err = handleVtxoMarkersMigration(m, db.Write(), config.DataStoreType)
-		if err != nil {
-			return nil, fmt.Errorf("failed to handle vtxo markers migration: %w", err)
-		}
-
-		if err := m.Up(); err != nil && !errors.Is(err, migrate.ErrNoChange) {
-			return nil, fmt.Errorf("failed to run migrations: %s", err)
-		}
-
-		if err := handleSettingsSeed(
-			context.Background(), db.Write(), config.DataStoreType, config.Settings,
-		); err != nil {
-			return nil, fmt.Errorf("failed to seed settings: %w", err)
-		}
-
-		roundStore, err = roundStoreFactory(db)
-		if err != nil {
-			return nil, fmt.Errorf("failed to open round store: %s", err)
-		}
-		vtxoStore, err = vtxoStoreFactory(db)
-		if err != nil {
-			return nil, fmt.Errorf("failed to open vtxo store: %s", err)
-		}
-		offchainTxStore, err = offchainTxStoreFactory(db)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create offchain tx store: %w", err)
-		}
-		convictionStore, err = convictionStoreFactory(db)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create conviction store: %w", err)
-		}
-		assetStore, err = assetStoreFactory(db)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create asset store: %w", err)
-		}
-		settingsStore, err = settingsStoreFactory(db)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create settings store: %w", err)
-		}
-		markerStore, err = markerStoreFactory(db)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create marker store: %w", err)
-		}
 	}
 
 	svc := &service{
 		eventStore:             eventStore,
 		roundStore:             roundStore,
 		vtxoStore:              vtxoStore,
+		utxoStore:              utxoStore,
 		markerStore:            markerStore,
 		offchainTxStore:        offchainTxStore,
 		txDecoder:              txDecoder,
@@ -451,6 +294,7 @@ func NewService(config ServiceConfig, txDecoder ports.TxDecoder) (ports.RepoMana
 		settingsStore:          settingsStore,
 		batchEventHandler:      newUpdateHandler[domain.Round](),
 		offchainTxEventHandler: newUpdateHandler[domain.OffchainTx](),
+		onchainTxEventHandler:  newUpdateHandler[domain.OnchainTx](),
 	}
 
 	// Register handlers that take care of keeping the projection store up-to-date.
@@ -458,6 +302,9 @@ func NewService(config ServiceConfig, txDecoder ports.TxDecoder) (ports.RepoMana
 		eventStore.RegisterEventsHandler(domain.RoundTopic, svc.updateProjectionsAfterRoundEvents)
 		eventStore.RegisterEventsHandler(
 			domain.OffchainTxTopic, svc.updateProjectionsAfterOffchainTxEvents,
+		)
+		eventStore.RegisterEventsHandler(
+			domain.OnchainTxTopic, svc.updateProjectionsAfterOnchainTxEvents,
 		)
 	}
 
@@ -478,6 +325,10 @@ func (s *service) Assets() domain.AssetRepository {
 
 func (s *service) Vtxos() domain.VtxoRepository {
 	return s.vtxoStore
+}
+
+func (s *service) CosignedUtxos() domain.UtxoRepository {
+	return s.utxoStore
 }
 
 func (s *service) Markers() domain.MarkerRepository {
@@ -504,21 +355,132 @@ func (s *service) RegisterOffchainTxUpdateHandler(handler func(data domain.Offch
 	s.offchainTxEventHandler.set(handler)
 }
 
+func (s *service) RegisterOnchainTxUpdateHandler(handler func(data domain.OnchainTx)) {
+	s.onchainTxEventHandler.set(handler)
+}
+
 func (s *service) RegisterSettingsUpdateHandler(handler func(domain.Settings, []string)) {
 	s.settingsStore.RegisterUpdatesHandler(handler)
 }
 
+// Reconcile takes care of repairing the projection db in case any event in the past session
+// failed to be processed. Close waits for Reconcile to finish in case it's called while the
+// latter is running to not leave any update in mid-state.
+func (s *service) Reconcile() error {
+	s.projections.Add(1)
+	defer s.projections.Done()
+	return s.reconcileProjections()
+}
+
+// Close waits for in flight operation, then closes the stores, so
+// no update is cut off between its writes.
 func (s *service) Close() {
-	s.eventStore.Close()
+	s.closeOnce.Do(s.close)
+}
+
+func (s *service) close() {
+	if !s.drainProjections(projectionsShutdownTimeout) {
+		log.Warnf(
+			"projection updates still running after %s, closing stores anyway",
+			projectionsShutdownTimeout,
+		)
+	}
+
 	s.roundStore.Close()
 	s.vtxoStore.Close()
 	s.markerStore.Close()
 	s.offchainTxStore.Close()
 	s.convictionStore.Close()
+	s.assetStore.Close()
 	s.settingsStore.Close()
 }
 
+// goTracked runs fn in a goroutine Close waits for. Subscriber dispatches go
+// through here because the caller closes the channel they publish to right
+// after Close returns.
+func (s *service) goTracked(fn func()) {
+	s.projections.Add(1)
+	go func() {
+		defer s.projections.Done()
+		fn()
+	}()
+}
+
+// drainProjections closes the event store, which stops dispatching events and
+// waits for the handlers already dispatched, then waits for the projection work
+// still in flight. It reports whether both finished in time. On a timeout the
+// goroutine it started stays parked until they do or the process exits; it
+// holds nothing, so that is not a leak.
+func (s *service) drainProjections(timeout time.Duration) bool {
+	done := make(chan struct{})
+	go func() {
+		s.eventStore.Close()
+		s.projections.Wait()
+		close(done)
+	}()
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+// reconcileProjections repairs projections a previous run left half written.
+// Reconcile runs it before the application produces events, so it sees a quiescent
+// store. A failing repair is logged and cannot stop the node from starting.
+func (s *service) reconcileProjections() error {
+	return s.ensureSweptVtxos()
+}
+
+// ensureSweptVtxos marks the vtxos of fully swept batches that are missing a
+// swept mark. A sweep is recorded with two writes that are not one transaction,
+// the round then the vtxo outpoints, so an interruption between them leaves a
+// batch marked swept whose vtxos still look unswept. The swept insert ignores
+// duplicates, so a consistent store costs two reads and nothing else.
+func (s *service) ensureSweptVtxos() error {
+	ctx := context.Background()
+	commitmentTxids, err := s.roundStore.GetSweptRounds(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to get swept batches: %w", err)
+	}
+	if len(commitmentTxids) == 0 {
+		return nil
+	}
+
+	// One read across every swept batch, with the predicate the sweeper uses
+	// to pick what a batch sweep covers, so reconciliation marks exactly what
+	// the sweep would have.
+	outpoints, err := s.vtxoStore.GetSweepableVtxosByCommitmentTxids(ctx, commitmentTxids)
+	if err != nil {
+		return fmt.Errorf(
+			"failed to read the unswept vtxos of %d swept batches: %w",
+			len(commitmentTxids), err,
+		)
+	}
+	if len(outpoints) == 0 {
+		return nil
+	}
+
+	// sweptAt is the time of the repair, not of the original sweep, which the
+	// projection no longer knows.
+	if err := s.markerStore.SweepVtxoOutpoints(ctx, outpoints, time.Now().Unix()); err != nil {
+		return fmt.Errorf("failed to sweep %d vtxos of swept batches: %w", len(outpoints), err)
+	}
+	log.Debugf("reconciled %d vtxos missed to be marked as swept", len(outpoints))
+	return nil
+}
+
+// updateProjectionsAfterRoundEvents updates the projections as soon as round events are recorded
+// to the event db. It makes use of a background context and Close waits for it to complete before
+// closing the stores.
 func (s *service) updateProjectionsAfterRoundEvents(events []domain.Event) {
+	s.projections.Add(1)
+	defer s.projections.Done()
+
 	ctx := context.Background()
 	round := domain.NewRoundFromEvents(events)
 	updateFn := func() bool {
@@ -536,23 +498,72 @@ func (s *service) updateProjectionsAfterRoundEvents(events []domain.Event) {
 
 		lastEvent := events[len(events)-1]
 		if lastEvent.GetType() == domain.EventTypeBatchSwept {
-			event := lastEvent.(domain.BatchSwept)
-			allSweptVtxos := append(event.LeafVtxos, event.PreconfirmedVtxos...)
+			// Make sure to replay all events and do not miss any other sweep event. This can
+			// happen if a batch was partially unrolled and different batched outputs get swept
+			// nearly at the same time. In that case, this logic will be triggered twice, the first
+			// doing all the work, the second must be no-op.
+			allSweptVtxos := make([]domain.Outpoint, 0)
+			seen := make(map[domain.Outpoint]struct{})
+			fullySwept := false
+			addVtxos := func(vtxos []domain.Outpoint) {
+				for _, vtxo := range vtxos {
+					if _, dup := seen[vtxo]; dup {
+						continue
+					}
+					seen[vtxo] = struct{}{}
+					allSweptVtxos = append(allSweptVtxos, vtxo)
+				}
+			}
+			for _, e := range events {
+				swept, ok := e.(domain.BatchSwept)
+				if !ok {
+					continue
+				}
+				fullySwept = swept.FullySwept
+				addVtxos(swept.LeafVtxos)
+				addVtxos(swept.PreconfirmedVtxos)
+			}
+
+			// Make the logic idempotent and just do nothing if all vtxos are already swept.
+			existing, err := repo.GetVtxos(ctx, allSweptVtxos)
+			if err != nil {
+				log.WithError(err).Warn(
+					"failed to read vtxos for sweep projection, aborting round projection " +
+						"(update not dispatched, not retried)",
+				)
+				return false
+			}
+			alreadySwept := make(map[domain.Outpoint]struct{}, len(existing))
+			for _, vtxo := range existing {
+				if vtxo.Swept {
+					alreadySwept[vtxo.Outpoint] = struct{}{}
+				}
+			}
+			toSweep := make([]domain.Outpoint, 0, len(allSweptVtxos))
+			for _, outpoint := range allSweptVtxos {
+				if _, done := alreadySwept[outpoint]; !done {
+					toSweep = append(toSweep, outpoint)
+				}
+			}
+			if len(toSweep) == 0 {
+				return true
+			}
+
 			// Per-outpoint sweeping avoids marker over-reach: markers can be shared
 			// across independent subtrees when offchain txs consolidate inputs from
 			// different lineages. Sweeping by marker would incorrectly mark unrelated
 			// VTXOs as swept (same reason the checkpoint path uses SweepVtxoOutpoints).
 			sweptAt := time.Now().Unix()
-			if err := s.markerStore.SweepVtxoOutpoints(ctx, allSweptVtxos, sweptAt); err != nil {
+			if err := s.markerStore.SweepVtxoOutpoints(ctx, toSweep, sweptAt); err != nil {
 				log.WithError(err).Warn(
 					"failed to sweep vtxo outpoints for batch, aborting round projection " +
 						"(update not dispatched, not retried)",
 				)
 				return false
 			}
-			log.Debugf("swept %d vtxo outpoints for batch", len(allSweptVtxos))
+			log.Debugf("swept %d vtxo outpoints for batch", len(toSweep))
 
-			if event.FullySwept {
+			if fullySwept {
 				log.WithField("commitment_txid", round.CommitmentTxid).Debugf(
 					"round %s fully swept", round.Id,
 				)
@@ -594,16 +605,42 @@ func (s *service) updateProjectionsAfterRoundEvents(events []domain.Event) {
 			}
 			log.Debugf("created root markers for %d vtxos", len(newVtxos))
 		}
+
+		// We keep track of boarding utxos as cosigned utxos.
+		boardingUtxos, err := getBoardingUtxosFromRound(*round, s.txDecoder)
+		if err != nil {
+			log.WithError(err).Warn(
+				"failed to extract boarding utxos, aborting round projection " +
+					"(update not dispatched, not retried)",
+			)
+			return false
+		}
+		if len(boardingUtxos) > 0 {
+			if err := s.utxoStore.AddUtxos(ctx, boardingUtxos, ""); err != nil {
+				log.WithError(err).Warn(
+					"failed to add boarding utxos, aborting round projection " +
+						"(update not dispatched, not retried)",
+				)
+				return false
+			}
+			log.Debugf("added %d boarding utxos", len(boardingUtxos))
+		}
 		return true
 	}
 
 	dispatch := updateFn()
 	if dispatch {
-		go s.batchEventHandler.dispatch(*round)
+		s.goTracked(func() { s.batchEventHandler.dispatch(*round) })
 	}
 }
 
+// updateProjectionsAfterOffchainTxEvents updates the projections as soon as offchain tx events are
+// recorded to the event db. It makes use of a background context and Close waits for it to
+// complete before closing the stores.
 func (s *service) updateProjectionsAfterOffchainTxEvents(events []domain.Event) {
+	s.projections.Add(1)
+	defer s.projections.Done()
+
 	ctx := context.Background()
 	offchainTx := domain.NewOffchainTxFromEvents(events)
 	updateFn := func() bool {
@@ -614,7 +651,7 @@ func (s *service) updateProjectionsAfterOffchainTxEvents(events []domain.Event) 
 		log.Debugf("added or updated offchain tx %s", offchainTx.ArkTxid)
 
 		switch {
-		case offchainTx.IsAccepted():
+		case offchainTx.IsAccepted(), offchainTx.IsFinalized():
 			spentVtxos := make(map[domain.Outpoint]string)
 			for _, tx := range offchainTx.CheckpointTxs {
 				txid, ins, _, err := s.txDecoder.DecodeTx(tx)
@@ -623,7 +660,7 @@ func (s *service) updateProjectionsAfterOffchainTxEvents(events []domain.Event) 
 					continue
 				}
 				for _, in := range ins {
-					spentVtxos[in] = txid
+					spentVtxos[in.Outpoint] = txid
 				}
 			}
 
@@ -634,7 +671,10 @@ func (s *service) updateProjectionsAfterOffchainTxEvents(events []domain.Event) 
 				return false
 			}
 			log.Debugf("spent %d vtxos", len(spentVtxos))
-		case offchainTx.IsFinalized():
+			if offchainTx.IsAccepted() {
+				return true
+			}
+
 			txid, _, outs, err := s.txDecoder.DecodeTx(offchainTx.ArkTx)
 			if err != nil {
 				log.WithError(err).Warn("failed to decode ark tx")
@@ -734,7 +774,7 @@ func (s *service) updateProjectionsAfterOffchainTxEvents(events []domain.Event) 
 						// vtxos, the only other vtxos with that same "not spendable
 						// offchain" trait. If the dust marker can't be persisted the
 						// vtxo would instead look like a normal spendable vtxo
-						// (postgres/sqlite have no swept column), so we abort the
+						// (postgres has no swept column), so we abort the
 						// projection rather than store a mis-categorized vtxo; the
 						// event is not dispatched.
 						log.WithError(err).Warnf("failed to create dust marker %s", dustMarkerID)
@@ -756,8 +796,7 @@ func (s *service) updateProjectionsAfterOffchainTxEvents(events []domain.Event) 
 					// mark the vtxo as "swept" if it is below dust limit to prevent it from being spent again in a future offchain tx
 					// the only way to spend a swept vtxo is by collecting enough dust to cover the minSettlementVtxoAmount and then settle.
 					// because sub-dust vtxos are using OP_RETURN output script, they can't be unilaterally exited.
-					// Only badger persists this field directly. Postgres and sqlite
-					// have no swept column, so for them it is persisted via the dust
+					// Postgres has no swept column, so this is persisted via the dust
 					// marker sweep and the swept outpoints insert below.
 					Swept:     outputSwept,
 					Depth:     newDepth,
@@ -828,7 +867,87 @@ func (s *service) updateProjectionsAfterOffchainTxEvents(events []domain.Event) 
 
 	dispatch := updateFn()
 	if dispatch {
-		go s.offchainTxEventHandler.dispatch(*offchainTx)
+		s.goTracked(func() { s.offchainTxEventHandler.dispatch(*offchainTx) })
+	}
+}
+
+// updateProjectionsAfterOnchainTxEvents updates the projections as soon as onchain tx events are
+// recorded to the event db. It makes use of a background context and Close waits for it to
+// complete before closing the stores.
+func (s *service) updateProjectionsAfterOnchainTxEvents(events []domain.Event) {
+	s.projections.Add(1)
+	defer s.projections.Done()
+
+	ctx := context.Background()
+	onchainTx := domain.NewOnchainTxFromEvents(events)
+	updateFn := func() bool {
+		switch {
+		case onchainTx.IsBroadcasted():
+			utxos, err := getUtxosFromOnchainTx(*onchainTx, s.txDecoder)
+			if err != nil {
+				log.WithError(err).Warnf(
+					"failed to get cosigned utxos from onchain tx %s", onchainTx.Txid,
+				)
+				return false
+			}
+			// An unrolled vtxo is stored as a pointer to its vtxo record, with no pubkey and
+			// amount, the utxo table refuses a row duplicating a vtxo.
+			outpoints := make([]domain.Outpoint, 0, len(utxos))
+			for _, utxo := range utxos {
+				outpoints = append(outpoints, utxo.Outpoint)
+			}
+			vtxos, err := s.vtxoStore.GetVtxos(ctx, outpoints)
+			if err != nil {
+				log.WithError(err).Warnf(
+					"failed to get vtxos spent by onchain tx %s", onchainTx.Txid,
+				)
+				return false
+			}
+			for _, vtxo := range vtxos {
+				for i := range utxos {
+					if utxos[i].Outpoint == vtxo.Outpoint {
+						utxos[i].PubKey, utxos[i].Amount = "", 0
+					}
+				}
+			}
+			if err := s.utxoStore.AddUtxos(ctx, utxos, onchainTx.Tx); err != nil {
+				log.WithError(err).Warn("failed to add cosigned utxos")
+				return false
+			}
+			log.Debugf("added %d cosigned utxos from onchain tx %s", len(utxos), onchainTx.Txid)
+		case onchainTx.IsConfirmed():
+			utxos, err := getUtxosFromOnchainTx(*onchainTx, s.txDecoder)
+			if err != nil {
+				log.WithError(err).Warnf(
+					"failed to get cosigned utxos from onchain tx %s", onchainTx.Txid,
+				)
+				return false
+			}
+
+			for i := range utxos {
+				utxos[i].Spend = domain.UtxoSpend{
+					Txid:              onchainTx.Txid,
+					ConfirmedAtTime:   onchainTx.ConfirmedAtTime,
+					ConfirmedAtHeight: onchainTx.ConfirmedAtHeight,
+				}
+			}
+			if err := s.utxoStore.UpdateUtxos(ctx, utxos); err != nil {
+				log.WithError(err).Warnf(
+					"failed to confirm spend of cosigned utxos from onchain tx %s", onchainTx.Txid,
+				)
+				return false
+			}
+			log.Debugf(
+				"confirmed spend of %d cosigned utxos from onchain tx %s",
+				len(utxos), onchainTx.Txid,
+			)
+		}
+		return true
+	}
+
+	dispatch := updateFn()
+	if dispatch {
+		s.goTracked(func() { s.onchainTxEventHandler.dispatch(*onchainTx) })
 	}
 }
 
@@ -846,7 +965,7 @@ func getSpentVtxoKeysFromRound(
 			continue
 		}
 		for _, in := range ins {
-			forfeitInputs[in] = forfeitTx.Txid
+			forfeitInputs[in.Outpoint] = forfeitTx.Txid
 		}
 	}
 
@@ -861,6 +980,60 @@ func getSpentVtxoKeysFromRound(
 		}
 	}
 	return spentVtxos
+}
+
+// getBoardingUtxosFromRound returns the boarding utxos consumed by the round, to be recorded
+// as cosigned utxos spent by the commitment tx.
+//
+// Every intent proves ownership of its inputs with a BIP322 proof: inputs [1:] of the proof
+// are the claimed outpoints, each with its prevout, while intent.Inputs are the ones that were
+// registered as vtxos, unrolled included. Whatever is claimed by the proof and is not a vtxo
+// is a boarding utxo, the same rule used at registration time.
+func getBoardingUtxosFromRound(
+	round domain.Round, txDecoder ports.TxDecoder,
+) ([]domain.Utxo, error) {
+	utxos := make([]domain.Utxo, 0)
+	for _, intent := range round.Intents {
+		vtxos := make(map[domain.Outpoint]struct{}, len(intent.Inputs))
+		for _, vtxo := range intent.Inputs {
+			vtxos[vtxo.Outpoint] = struct{}{}
+		}
+
+		_, ins, _, err := txDecoder.DecodeTx(intent.Proof)
+		if err != nil {
+			return nil, fmt.Errorf("failed to decode intent %s: %w", intent.Id, err)
+		}
+		// An intent proof must have at least two inputs as per BIP322.
+		if len(ins) < 2 {
+			return nil, fmt.Errorf("malformed proof of intent %s: missing inputs", intent.Id)
+		}
+
+		// Skip input 0, the BIP322 message input.
+		for _, in := range ins[1:] {
+			if _, isVtxo := vtxos[in.Outpoint]; isVtxo {
+				continue
+			}
+			if in.Prevout == nil {
+				return nil, fmt.Errorf(
+					"boarding input %s of intent %s misses prevout", in.Outpoint, intent.Id,
+				)
+			}
+			if !txscript.IsPayToTaproot(in.Prevout.PkScript) {
+				return nil, fmt.Errorf(
+					"boarding input %s of intent %s is not a taproot output",
+					in.Outpoint, intent.Id,
+				)
+			}
+			utxos = append(utxos, domain.Utxo{
+				Outpoint:  in.Outpoint,
+				Amount:    in.Prevout.Amount,
+				PubKey:    hex.EncodeToString(in.Prevout.PkScript[2:]), // drop 2 opcodes bytes
+				Spend:     domain.UtxoSpend{Txid: round.CommitmentTxid},
+				CreatedAt: round.EndingTimestamp,
+			})
+		}
+	}
+	return utxos, nil
 }
 
 func getNewVtxosFromRound(round domain.Round, txDecoder ports.TxDecoder) []domain.Vtxo {
@@ -1002,25 +1175,6 @@ func getAssetsFromTxOuts(txid string, txOuts []ports.TxOut) (
 	return issuances, assetDenominations, nil
 }
 
-func initBadgerArkRepository(args ...interface{}) (badgerdb.ArkRepository, error) {
-	if arkRepo == nil {
-		repo, err := badgerdb.NewArkRepository(args...)
-		if err != nil {
-			return nil, err
-		}
-		arkRepo = repo
-	}
-	return arkRepo, nil
-}
-
-func newBadgerRoundRepository(args ...interface{}) (domain.RoundRepository, error) {
-	return initBadgerArkRepository(args...)
-}
-
-func newBadgerOffchainTxRepository(args ...interface{}) (domain.OffchainTxRepository, error) {
-	return initBadgerArkRepository(args...)
-}
-
 // stepwise migration for intent txid field addition
 func handleIntentTxidMigration(m *migrate.Migrate, db *sql.DB, dbType string) error {
 	intentTxidMigrationBegin := uint(20260114000000)
@@ -1043,10 +1197,6 @@ func handleIntentTxidMigration(m *migrate.Migrate, db *sql.DB, dbType string) er
 		switch dbType {
 		case "postgres":
 			if err := pgdb.BackfillIntentTxid(context.Background(), db); err != nil {
-				return fmt.Errorf("failed to backfill intent txid field: %w", err)
-			}
-		case "sqlite":
-			if err := sqlitedb.BackfillIntentTxid(context.Background(), db); err != nil {
 				return fmt.Errorf("failed to backfill intent txid field: %w", err)
 			}
 		default:
@@ -1086,10 +1236,6 @@ func handleVtxoMarkersMigration(m *migrate.Migrate, db *sql.DB, dbType string) e
 		if err := pgdb.BackfillVtxoMarkers(context.Background(), db); err != nil {
 			return fmt.Errorf("failed to backfill vtxo markers: %w", err)
 		}
-	case "sqlite":
-		if err := sqlitedb.BackfillVtxoMarkers(context.Background(), db); err != nil {
-			return fmt.Errorf("failed to backfill vtxo markers: %w", err)
-		}
 	default:
 		return fmt.Errorf("unsupported db type for vtxo markers migration: %s", dbType)
 	}
@@ -1106,9 +1252,36 @@ func handleSettingsSeed(
 	switch dbType {
 	case "postgres":
 		return pgdb.SeedSettings(ctx, db, defaults)
-	case "sqlite":
-		return sqlitedb.SeedSettings(ctx, db, defaults)
 	default:
 		return fmt.Errorf("unsupported db type for settings seed: %s", dbType)
 	}
+}
+
+func getUtxosFromOnchainTx(
+	onchainTx domain.OnchainTx, txDecoder ports.TxDecoder,
+) ([]domain.Utxo, error) {
+	_, ins, _, err := txDecoder.DecodeTx(onchainTx.Tx)
+	if err != nil {
+		return nil, err
+	}
+
+	utxos := make([]domain.Utxo, 0, len(onchainTx.SignedInputs))
+	for _, in := range ins {
+		if _, ok := onchainTx.SignedInputs[in.String()]; !ok {
+			continue
+		}
+		if in.Prevout == nil {
+			return nil, fmt.Errorf(
+				"signed input %s of onchain tx %s misses prevout", in.Outpoint, onchainTx.Txid,
+			)
+		}
+		utxos = append(utxos, domain.Utxo{
+			Outpoint:  in.Outpoint,
+			Amount:    in.Prevout.Amount,
+			PubKey:    hex.EncodeToString(in.Prevout.PkScript[2:]), // drop 2 opcodes bytes
+			CreatedAt: onchainTx.BroadcastedAt,
+			Spend:     domain.UtxoSpend{Txid: onchainTx.Txid},
+		})
+	}
+	return utxos, nil
 }

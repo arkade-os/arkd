@@ -10,19 +10,20 @@ import (
 	"strings"
 	"time"
 
+	arklib "github.com/arkade-os/arkd/pkg/ark-lib"
 	"github.com/arkade-os/arkd/pkg/ark-lib/script"
-	"github.com/arkade-os/arkd/pkg/ark-lib/txutils"
+	"github.com/arkade-os/arkd/pkg/ark-lib/txsigner"
 	"github.com/arkade-os/arkd/pkg/arkd-wallet/core/application"
 	"github.com/arkade-os/arkd/pkg/arkd-wallet/core/ports"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/btcutil/coinset"
-	"github.com/btcsuite/btcd/btcutil/psbt"
-	"github.com/btcsuite/btcd/chaincfg"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/txscript"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/btcutil/v2/coinset"
+	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/psbt/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/lightningnetwork/lnd/input"
 	"github.com/lightningnetwork/lnd/lntypes"
@@ -32,9 +33,7 @@ import (
 )
 
 var (
-	ErrWalletLocked        = fmt.Errorf("wallet is locked")
-	ErrSignerDisabled      = fmt.Errorf("signer not enabled")
-	ErrSignerAlreadyLoaded = fmt.Errorf("signer key already loaded")
+	ErrWalletLocked = fmt.Errorf("wallet is locked")
 
 	ANCHOR_PKSCRIPT = []byte{0x51, 0x02, 0x4e, 0x73}
 )
@@ -44,18 +43,10 @@ var (
 const biggestInputSize = 148 + 182 // = 330 vbytes
 
 type WalletOptions struct {
-	SeedRepository       ports.SeedRepository
-	Cypher               ports.Cypher
-	Nbxplorer            ports.Nbxplorer
-	Network              string
-	SignerKey            *btcec.PrivateKey
-	DeprecatedSignerKeys []DeprecatedSignerKey
-}
-
-type DeprecatedSignerKey struct {
-	Key *btcec.PrivateKey
-	// unix timestamp after which the key is no longer accepted, 0 if unset
-	CutoffDate int64
+	SeedRepository ports.SeedRepository
+	Cypher         ports.Cypher
+	Nbxplorer      ports.Nbxplorer
+	Network        string
 }
 
 type wallet struct {
@@ -158,6 +149,10 @@ func (w *wallet) Unlock(ctx context.Context, password string) error {
 	go func() {
 		// To not send the notification immediately after unlocking
 		<-time.After(500 * time.Millisecond)
+		// The wallet may have been locked in the meantime, don't send a stale ready update.
+		if w.keyMgr == nil {
+			return
+		}
 		select {
 		case w.readyCh <- true:
 		default:
@@ -234,28 +229,6 @@ func (w *wallet) DeriveConnectorAddress(ctx context.Context) (string, error) {
 	}
 
 	return addresses[0], nil
-}
-
-func (w *wallet) GetSignerPubkey(ctx context.Context) (string, error) {
-	if w.SignerKey == nil {
-		return "", ErrSignerDisabled
-	}
-
-	pubkey := hex.EncodeToString(w.SignerKey.PubKey().SerializeCompressed())
-	return pubkey, nil
-}
-
-func (w *wallet) GetDeprecatedSignerPubkeys(
-	ctx context.Context,
-) ([]application.DeprecatedSignerPubkey, error) {
-	pubkeys := make([]application.DeprecatedSignerPubkey, 0, len(w.DeprecatedSignerKeys))
-	for _, k := range w.DeprecatedSignerKeys {
-		pubkeys = append(pubkeys, application.DeprecatedSignerPubkey{
-			Pubkey:     hex.EncodeToString(k.Key.PubKey().SerializeCompressed()),
-			CutoffDate: k.CutoffDate,
-		})
-	}
-	return pubkeys, nil
 }
 
 func (w *wallet) EstimateFees(ctx context.Context, rawTx string) (uint64, error) {
@@ -472,10 +445,44 @@ func (w *wallet) selectCoins(
 		return nil, 0, err
 	}
 
+	// txCache caches txid -> is TRUC (v3) tx, to spare calls to nbxplorer for utxos of the
+	// same unconfirmed tx.
+	txCache := make(map[string]bool)
 	availableUtxos := make([]coinset.Coin, 0, len(mainAccountUtxos))
 	for _, utxo := range mainAccountUtxos {
 		if confirmedOnly && utxo.Confirmations < 1 {
 			continue
+		}
+		if utxo.Confirmations == 0 {
+			txid := utxo.Hash.String()
+			if _, ok := txCache[txid]; !ok {
+				details, err := w.Nbxplorer.GetTransaction(ctx, txid)
+				if err != nil {
+					log.WithError(err).Warnf(
+						"failed to get unconfirmed tx, excluding utxo %s:%d from coin selection",
+						txid, utxo.Index,
+					)
+					continue
+				}
+				tx := &wire.MsgTx{}
+				if err := tx.Deserialize(
+					hex.NewDecoder(strings.NewReader(details.Hex)),
+				); err != nil {
+					log.WithError(err).Warnf(
+						"failed to parse unconfirmed tx, excluding utxo %s:%d from coin selection",
+						txid, utxo.Index,
+					)
+					continue
+				}
+				txCache[txid] = tx.Version == 3
+			}
+			// Exclude unconfirmed utxos of TRUC (v3) txs, like the parent and the child of a CPFP
+			// package: a TRUC parent can have only one unconfirmed child, the anchor bump, and a
+			// TRUC child can have no unconfirmed descendants. Such coins can be spent only once
+			// confirmed.
+			if isTruc := txCache[txid]; isTruc {
+				continue
+			}
 		}
 		if _, isLocked := lockedOutpoints[utxo.OutPoint]; isLocked {
 			continue
@@ -618,9 +625,6 @@ func (w *wallet) SignTransaction(
 	if signMode == application.SignModeLiquidityProvider && w.keyMgr == nil {
 		return "", ErrWalletLocked
 	}
-	if signMode == application.SignModeSigner && w.SignerKey == nil {
-		return "", ErrSignerDisabled
-	}
 
 	ptx, err := psbt.NewFromRawBytes(strings.NewReader(partialTx), true)
 	if err != nil {
@@ -675,12 +679,7 @@ func (w *wallet) SignTransaction(
 		}
 
 		if len(input.TaprootLeafScript) > 0 {
-			var signingKey *btcec.PrivateKey
-			if signMode == application.SignModeSigner {
-				signingKey = w.signerKeyForLeaf(input.TaprootLeafScript[0].Script)
-			} else {
-				signingKey = w.keyMgr.forfeitPrvkey
-			}
+			signingKey := w.keyMgr.forfeitPrvkey
 
 			tapLeaf := txscript.NewBaseTapLeaf(input.TaprootLeafScript[0].Script)
 
@@ -733,104 +732,15 @@ func (w *wallet) SignTransaction(
 	}
 
 	if extractRawTx {
-		for i, in := range ptx.Inputs {
-			isTaproot := txscript.IsPayToTaproot(in.WitnessUtxo.PkScript)
-			if isTaproot && len(in.TaprootLeafScript) > 0 {
-				closure, err := script.DecodeClosure(in.TaprootLeafScript[0].Script)
-				if err != nil {
-					return "", err
-				}
-
-				conditionWitness, err := txutils.GetArkPsbtConditionWitness(ptx, i)
-				if err != nil {
-					return "", err
-				}
-
-				args := make(map[string][]byte)
-				if conditionWitness != nil {
-					var conditionWitnessBytes bytes.Buffer
-					if err := psbt.WriteTxWitness(&conditionWitnessBytes, conditionWitness); err != nil {
-						return "", err
-					}
-					args[string(txutils.ArkFieldConditionWitness)] = conditionWitnessBytes.Bytes()
-				}
-
-				for _, sig := range in.TaprootScriptSpendSig {
-					args[hex.EncodeToString(sig.XOnlyPubKey)] = sig.Signature
-				}
-
-				witness, err := closure.Witness(in.TaprootLeafScript[0].ControlBlock, args)
-				if err != nil {
-					return "", err
-				}
-
-				var witnessBuf bytes.Buffer
-				if err := psbt.WriteTxWitness(&witnessBuf, witness); err != nil {
-					return "", err
-				}
-
-				ptx.Inputs[i].FinalScriptWitness = witnessBuf.Bytes()
-				continue
-			}
-
-			if err := psbt.Finalize(ptx, i); err != nil {
-				return "", fmt.Errorf("failed to finalize input %d: %w", i, err)
-			}
-		}
-
-		extracted, err := psbt.Extract(ptx)
-		if err != nil {
-			return "", err
-		}
-
-		var buf bytes.Buffer
-		if err := extracted.Serialize(&buf); err != nil {
-			return "", err
-		}
-
-		return hex.EncodeToString(buf.Bytes()), nil
+		return txsigner.ExtractFinalizedTx(ptx)
 	}
 
 	return ptx.B64Encode()
 }
 
-// signerKeyForLeaf returns the deprecated signer key referenced by the leaf, or the current SignerKey.
-func (w *wallet) signerKeyForLeaf(leafScript []byte) *btcec.PrivateKey {
-	if len(w.DeprecatedSignerKeys) == 0 {
-		return w.SignerKey
-	}
-
-	closure, err := script.DecodeClosure(leafScript)
-	if err != nil {
-		return w.SignerKey
-	}
-
-	leafKeys := make([]*btcec.PublicKey, 0)
-	switch c := closure.(type) {
-	case *script.MultisigClosure:
-		leafKeys = c.PubKeys
-	case *script.CLTVMultisigClosure:
-		leafKeys = c.PubKeys
-	case *script.ConditionMultisigClosure:
-		leafKeys = c.PubKeys
-	default:
-		return w.SignerKey
-	}
-
-	for _, k := range w.DeprecatedSignerKeys {
-		want := schnorr.SerializePubKey(k.Key.PubKey())
-		for _, pubkey := range leafKeys {
-			if bytes.Equal(schnorr.SerializePubKey(pubkey), want) {
-				return k.Key
-			}
-		}
-	}
-	return w.SignerKey
-}
-
 // WithdrawAll withdraws all available balance including connectors account funds
 func (w *wallet) WithdrawAll(ctx context.Context, destinationAddress string) (string, error) {
-	destinationAddr, err := btcutil.DecodeAddress(destinationAddress, w.chainParams())
+	destinationAddr, err := arklib.DecodeBitcoinAddress(destinationAddress, w.chainParams())
 	if err != nil {
 		return "", fmt.Errorf("invalid address: %w", err)
 	}
@@ -875,7 +785,7 @@ func (w *wallet) Withdraw(ctx context.Context, destinationAddress string, amount
 	}
 
 	// validate the destination address
-	destinationAddr, err := btcutil.DecodeAddress(destinationAddress, w.chainParams())
+	destinationAddr, err := arklib.DecodeBitcoinAddress(destinationAddress, w.chainParams())
 	if err != nil {
 		return "", fmt.Errorf("invalid address: %w", err)
 	}
@@ -943,15 +853,6 @@ func (w *wallet) Withdraw(ctx context.Context, destinationAddress string, amount
 	return txid, nil
 }
 
-func (w *wallet) LoadSignerKey(ctx context.Context, prvkey *btcec.PrivateKey) error {
-	if w.SignerKey != nil {
-		return ErrSignerAlreadyLoaded
-	}
-
-	w.SignerKey = prvkey
-	return nil
-}
-
 func (w *wallet) Close() {
 	// nolint:errcheck
 	w.Nbxplorer.Close()
@@ -1015,7 +916,7 @@ func (w *wallet) withdrawPartially(ctx context.Context, feeRate chainfee.SatPerK
 			return nil, fmt.Errorf("failed to generate change address: %w", err)
 		}
 
-		changeAddr, err := btcutil.DecodeAddress(changeAddress, w.chainParams())
+		changeAddr, err := arklib.DecodeBitcoinAddress(changeAddress, w.chainParams())
 		if err != nil {
 			return nil, fmt.Errorf("failed to decode change address: %w", err)
 		}

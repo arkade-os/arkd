@@ -43,24 +43,47 @@ type Error interface {
 	CodeName() string
 	GrpcCode() grpccodes.Code
 	Metadata() map[string]string
+	// InternalCause returns the internal cause of the error if set, the error itself otherwise. It's
+	// meant for what is recorded or logged server side, never for what is returned to clients.
+	InternalCause() error
 }
 
 type TypedError[MT any] interface {
 	Error
 	WithMetadata(MT) TypedError[MT]
+	// WithInternalCause sets a cause that never reaches the client: Error() and the metadata
+	// don't include it, while InternalCause() and Log() do.
+	WithInternalCause(error) TypedError[MT]
 }
 
 // ErrorImpl is the default concrete implementation of TypedError.
 type ErrorImpl[MT any] struct {
-	code     Code[MT]
-	cause    error
-	metadata MT
+	code          Code[MT]
+	cause         error
+	internalCause error
+	metadata      MT
 }
 
 func (e *ErrorImpl[MT]) Log() *log.Entry {
-	return log.WithField("name", e.code.Name).
+	entry := log.WithField("name", e.code.Name).
 		WithField("code", e.code.Code).
 		WithField("metadata", e.metadata)
+	if e.internalCause != nil {
+		entry = entry.WithField("cause", e.internalCause.Error())
+	}
+	return entry
+}
+
+func (e *ErrorImpl[MT]) InternalCause() error {
+	if e.internalCause == nil {
+		return e
+	}
+	return e.internalCause
+}
+
+func (e *ErrorImpl[MT]) WithInternalCause(cause error) TypedError[MT] {
+	e.internalCause = cause
+	return e
 }
 
 func (e *ErrorImpl[MT]) Metadata() map[string]string {
@@ -105,7 +128,25 @@ func (e *ErrorImpl[MT]) WithMetadata(metadata MT) TypedError[MT] {
 }
 
 type VtxoMetadata struct {
-	VtxoOutpoint string `json:"vtxo_outpoint"`
+	VtxoOutpoints []string `json:"vtxo_outpoints"`
+}
+
+// MarshalJSON also writes the first outpoint as vtxo_outpoint.
+func (m VtxoMetadata) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		VtxoOutpoint  string   `json:"vtxo_outpoint"`
+		VtxoOutpoints []string `json:"vtxo_outpoints"`
+	}{
+		VtxoOutpoint:  firstOutpoint(m.VtxoOutpoints),
+		VtxoOutpoints: m.VtxoOutpoints,
+	})
+}
+
+func firstOutpoint(outpoints []string) string {
+	if len(outpoints) == 0 {
+		return ""
+	}
+	return outpoints[0]
 }
 
 type PsbtMetadata struct {
@@ -322,7 +363,27 @@ var INVALID_BOARDING_INPUT_SIG = Code[InvalidBoardingInputSigMetadata]{
 	grpccodes.InvalidArgument,
 }
 var SIGNING_SESSION_TIMED_OUT = Code[any]{28, "SIGNING_SESSION_TIMED_OUT", grpccodes.Internal}
-var VTXO_BANNED = Code[VtxoMetadata]{29, "VTXO_BANNED", grpccodes.InvalidArgument}
+
+type VtxoBannedMetadata struct {
+	VtxoOutpoints []string `json:"vtxo_outpoints"`
+	Scripts       []string `json:"scripts"`
+}
+
+// MarshalJSON also writes the first banned outpoint as vtxo_outpoint, like
+// VtxoMetadata does.
+func (m VtxoBannedMetadata) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		VtxoOutpoint  string   `json:"vtxo_outpoint"`
+		VtxoOutpoints []string `json:"vtxo_outpoints"`
+		Scripts       []string `json:"scripts"`
+	}{
+		VtxoOutpoint:  firstOutpoint(m.VtxoOutpoints),
+		VtxoOutpoints: m.VtxoOutpoints,
+		Scripts:       m.Scripts,
+	})
+}
+
+var VTXO_BANNED = Code[VtxoBannedMetadata]{29, "VTXO_BANNED", grpccodes.InvalidArgument}
 var VTXO_NOT_FOUND = Code[VtxoNotFoundMetadata]{30, "VTXO_NOT_FOUND", grpccodes.NotFound}
 
 var INTENT_INSUFFICIENT_FEE = Code[IntentInsufficientFeeMetadata]{
@@ -540,3 +601,52 @@ var INVALID_BATCH_OUTPUT_SCRIPT = Code[InvalidBatchOutputScriptMetadata]{
 	"INVALID_BATCH_OUTPUT_SCRIPT",
 	grpccodes.InvalidArgument,
 }
+
+type TopicsLimitMetadata struct {
+	SubscriptionId string `json:"subscription_id"`
+	MaxTopics      int    `json:"max_topics"`
+	GotTopics      int    `json:"got_topics"`
+}
+
+var TOPICS_LIMIT_EXCEEDED = Code[TopicsLimitMetadata]{
+	56,
+	"TOPICS_LIMIT_EXCEEDED",
+	grpccodes.InvalidArgument,
+}
+
+type SubscriptionsLimitMetadata struct {
+	MaxSubscriptions int `json:"max_subscriptions"`
+}
+
+// SUBSCRIPTIONS_LIMIT_EXCEEDED is resource exhaustion rather than bad input:
+// the caller's request is well formed and retrying later may succeed.
+var SUBSCRIPTIONS_LIMIT_EXCEEDED = Code[SubscriptionsLimitMetadata]{
+	57,
+	"SUBSCRIPTIONS_LIMIT_EXCEEDED",
+	grpccodes.ResourceExhausted,
+}
+
+type QueryFilterLimitMetadata struct {
+	Filter   string `json:"filter"`
+	MaxItems int    `json:"max_items"`
+	GotItems int    `json:"got_items"`
+}
+
+var QUERY_FILTER_LIMIT_EXCEEDED = Code[QueryFilterLimitMetadata]{
+	58,
+	"QUERY_FILTER_LIMIT_EXCEEDED",
+	grpccodes.InvalidArgument,
+}
+
+var NOT_ENOUGH_TREE_TX_COSIGNERS = Code[map[string]any]{
+	59,
+	"NOT_ENOUGH_TREE_TX_COSIGNERS",
+	grpccodes.InvalidArgument,
+}
+
+var OFFCHAIN_TX_ALREADY_FINALIZED = Code[OffchainTxValidationMetadata]{
+	62,
+	"OFFCHAIN_TX_ALREADY_FINALIZED",
+	grpccodes.FailedPrecondition,
+}
+var INVALID_TREE_NONCES = Code[any]{60, "INVALID_TREE_NONCES", grpccodes.InvalidArgument}

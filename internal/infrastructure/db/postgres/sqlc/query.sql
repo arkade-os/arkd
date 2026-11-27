@@ -100,8 +100,13 @@ UPDATE vtxo SET intent_id = @intent_id WHERE txid = @txid AND vout = @vout;
 -- name: UpdateVtxoExpiration :exec
 UPDATE vtxo SET expires_at = @expires_at WHERE txid = @txid AND vout = @vout;
 
--- name: UpdateVtxoUnrolled :exec
-UPDATE vtxo SET unrolled = true, updated_at = (EXTRACT(EPOCH FROM NOW()) * 1000)::BIGINT WHERE txid = @txid AND vout = @vout;
+-- name: UpdateVtxosUnrolled :many
+  UPDATE vtxo SET unrolled = true, updated_at = (EXTRACT(EPOCH FROM NOW()) * 1000)::BIGINT
+  WHERE (txid, vout) IN (
+      SELECT unnest(@txids::text[]), unnest(@vouts::integer[])
+  )
+  AND unrolled = false
+  RETURNING *;
 
 -- name: UpdateVtxoSettled :exec
 UPDATE vtxo SET spent = true, spent_by = @spent_by, settled_by = @settled_by, updated_at = (EXTRACT(EPOCH FROM NOW()) * 1000)::BIGINT
@@ -147,6 +152,28 @@ AND EXISTS (
     WHERE tree_tx.round_id = r.id AND tree_tx.type = 'tree'
 );
 
+-- name: SelectSweptRounds :many
+SELECT txid FROM round_with_commitment_tx_vw r
+WHERE r.swept = true AND r.ended = true AND r.failed = false
+AND EXISTS (
+    SELECT 1 FROM tx tree_tx
+    WHERE tree_tx.round_id = r.id AND tree_tx.type = 'tree'
+);
+
+-- name: SelectExpiredButNotSweptRounds :many
+SELECT r.txid FROM round_with_commitment_tx_vw r
+WHERE r.swept = false
+AND EXISTS (
+    SELECT 1 FROM vtxo_vw v
+    WHERE v.commitment_txid = r.txid
+      AND v.swept = false AND v.spent = false AND v.unrolled = false
+      AND v.expires_at > 1 AND v.expires_at < @now
+)
+AND NOT EXISTS (
+    SELECT 1 FROM vtxo_vw v
+    WHERE v.commitment_txid = r.txid AND v.unrolled = true
+);
+
 -- name: SelectExpiredRounds :many
 SELECT r.id, r.txid, CAST(r.ending_timestamp + r.vtxo_tree_expiration AS BIGINT) AS expired_at
 FROM round_with_commitment_tx_vw r
@@ -156,10 +183,6 @@ AND EXISTS (
     SELECT 1 FROM tx tree_tx
     WHERE tree_tx.round_id = r.id AND tree_tx.type = 'tree'
 );
-
-
-
-
 
 -- Batch listing for the admin API. Everything the listing renders is produced by
 -- this one query: filtering, ordering, the limit, the commitment txid and the
@@ -243,6 +266,11 @@ WHERE r.txid = @txid;
 SELECT round.connector_address FROM round
 WHERE round.swept = true AND round.failed = false AND round.ended = true AND round.connector_address <> '';
 
+-- name: SweepRounds :exec
+UPDATE round SET swept = true WHERE id in (
+  SELECT id FROM round_with_commitment_tx_vw WHERE txid = ANY(@txids::varchar[])
+);
+
 -- name: SelectTxs :many
 SELECT tx.txid, tx.tx AS data FROM tx WHERE tx.txid = ANY($1::varchar[])
 UNION
@@ -268,14 +296,98 @@ SELECT sqlc.embed(vtxo_vw) FROM vtxo_vw WHERE unrolled = false AND pubkey = @pub
 -- name: SelectVtxo :many
 SELECT sqlc.embed(vtxo_vw) FROM vtxo_vw WHERE txid = @txid AND vout = @vout;
 
--- name: SelectAllVtxos :many
-SELECT sqlc.embed(vtxo_vw) FROM vtxo_vw;
-
--- name: SelectVtxosWithPubkeys :many
+-- Batch form of SelectVtxo matching exact (txid, vout) pairs.
+-- name: SelectVtxosByOutpoints :many
 SELECT sqlc.embed(vtxo_vw) FROM vtxo_vw
-WHERE vtxo_vw.pubkey = ANY($1::varchar[])
-    AND vtxo_vw.updated_at >= @after::bigint
-    AND (@before::bigint = 0 OR vtxo_vw.updated_at <= @before::bigint);
+WHERE (vtxo_vw.txid, vtxo_vw.vout) IN (
+    SELECT unnest(@txids::text[]), unnest(@vouts::integer[])
+)
+ORDER BY vtxo_vw.txid, vtxo_vw.vout;
+
+-- Paged, filtered vtxo query by pubkeys. Each flag is inert when
+-- false. vtxo_vw has one row per asset, so the page is taken over DISTINCT
+-- outpoints and COUNT(*) OVER () counts vtxos, not asset rows.
+-- name: SelectVtxosWithPubkeysPage :many
+WITH matching AS (
+    SELECT DISTINCT v.txid, v.vout, v.created_at
+    FROM vtxo_vw v
+    WHERE v.pubkey = ANY(@pubkeys::varchar[])
+        AND v.updated_at >= @after::bigint
+        AND (@before::bigint = 0 OR v.updated_at <= @before::bigint)
+        AND (NOT @spendable_only::boolean OR (
+            v.spent = false AND COALESCE(v.swept, false) = false AND v.unrolled = false
+        ))
+        AND (NOT @spent_only::boolean OR (
+            v.spent = true OR COALESCE(v.swept, false) = true OR v.unrolled = true
+        ))
+        AND (NOT @renewable_only::boolean OR (v.spent = false AND v.unrolled = false))
+        AND (NOT @recoverable_only::boolean OR (
+            v.spent = false AND v.unrolled = false AND (
+                COALESCE(v.swept, false) = true
+                OR (v.commitments = '' AND v.commitment_txid = '')
+            )
+        ))
+        AND (NOT @pending_only::boolean OR (
+            v.spent = true AND v.unrolled = false AND COALESCE(v.settled_by, '') = ''
+            AND v.ark_txid IS NOT NULL AND NOT EXISTS (
+                SELECT 1 FROM vtxo AS o WHERE o.txid = v.ark_txid
+            )
+        ))
+), page AS (
+    SELECT m.txid, m.vout, m.created_at, COUNT(*) OVER ()::integer AS total
+    FROM matching m
+    ORDER BY m.created_at DESC, m.txid, m.vout
+    LIMIT (CASE WHEN @lim::integer <= 0 THEN NULL ELSE @lim::integer END)
+    OFFSET @off::integer
+)
+SELECT sqlc.embed(vtxo_vw), page.total FROM vtxo_vw
+JOIN page ON vtxo_vw.txid = page.txid AND vtxo_vw.vout = page.vout
+ORDER BY page.created_at DESC, page.txid, page.vout;
+
+-- Paged vtxos holding any of the assets, with the same flags as SelectVtxosWithPubkeysPage.
+-- Starts from asset_projection so the lookup can use its primary key index on
+-- (asset_id, txid, vout). Filtering on vtxo_vw.asset_id can't use that index and
+-- would scan every vtxo, because that column is a COALESCE over a LEFT JOIN.
+-- Matching the view's asset_id keeps one row per vtxo and asset, so the page is
+-- taken over DISTINCT outpoints to count a vtxo holding several of them once.
+-- name: SelectVtxosWithAssetsPage :many
+WITH matching AS (
+    SELECT DISTINCT v.txid, v.vout, v.created_at
+    FROM asset_projection ap
+    JOIN vtxo_vw v ON v.txid = ap.txid AND v.vout = ap.vout AND v.asset_id = ap.asset_id
+    WHERE ap.asset_id = ANY(@asset_ids::text[])
+        AND v.updated_at >= @after::bigint
+        AND (@before::bigint = 0 OR v.updated_at <= @before::bigint)
+        AND (NOT @spendable_only::boolean OR (
+            v.spent = false AND COALESCE(v.swept, false) = false AND v.unrolled = false
+        ))
+        AND (NOT @spent_only::boolean OR (
+            v.spent = true OR COALESCE(v.swept, false) = true OR v.unrolled = true
+        ))
+        AND (NOT @renewable_only::boolean OR (v.spent = false AND v.unrolled = false))
+        AND (NOT @recoverable_only::boolean OR (
+            v.spent = false AND v.unrolled = false AND (
+                COALESCE(v.swept, false) = true
+                OR (v.commitments = '' AND v.commitment_txid = '')
+            )
+        ))
+        AND (NOT @pending_only::boolean OR (
+            v.spent = true AND v.unrolled = false AND COALESCE(v.settled_by, '') = ''
+            AND v.ark_txid IS NOT NULL AND NOT EXISTS (
+                SELECT 1 FROM vtxo AS o WHERE o.txid = v.ark_txid
+            )
+        ))
+), page AS (
+    SELECT m.txid, m.vout, m.created_at, COUNT(*) OVER ()::integer AS total
+    FROM matching m
+    ORDER BY m.created_at DESC, m.txid, m.vout
+    LIMIT (CASE WHEN @lim::integer <= 0 THEN NULL ELSE @lim::integer END)
+    OFFSET @off::integer
+)
+SELECT sqlc.embed(vtxo_vw), page.total FROM vtxo_vw
+JOIN page ON vtxo_vw.txid = page.txid AND vtxo_vw.vout = page.vout
+ORDER BY page.created_at DESC, page.txid, page.vout;
+
 
 -- Reads swept-ness from vtxo_vw.swept (single source of truth: swept_marker OR
 -- swept_vtxo) so the accounting stays correct after the marker backfill empties
@@ -302,6 +414,9 @@ SELECT sqlc.embed(offchain_tx_vw) FROM offchain_tx_vw WHERE txid = @txid
 
 -- name: SelectOffchainTxsByTxids :many
 SELECT sqlc.embed(offchain_tx_vw) FROM offchain_tx_vw WHERE txid = ANY(@txids::varchar[]) AND COALESCE(fail_reason, '') = '';
+
+-- name: SelectCheckpointTxsByTxids :many
+SELECT tx FROM checkpoint_tx WHERE txid = ANY(@txids::varchar[]);
 
 -- Admin-only lookup: unlike SelectOffchainTx it does not filter by stage, so offchain
 -- txs that failed before being accepted can be inspected too.
@@ -345,12 +460,29 @@ WHERE v.amount >= @min_amount
     )
   );
 
+-- Two indexed lookups joined by UNION: vtxo(commitment_txid) for the batch's
+-- own vtxos and vtxo_commitment_txid(commitment_txid) for the ones descending
+-- from it. An OR over the two falls back to a full scan of vtxo.
 -- name: SelectSweepableVtxoOutpointsByCommitmentTxid :many
-SELECT DISTINCT v.txid AS vtxo_txid, v.vout AS vtxo_vout
+SELECT v.txid AS vtxo_txid, v.vout AS vtxo_vout
 FROM vtxo_vw v
-WHERE v.swept = false
-  AND (v.commitment_txid = @commitment_txid
-    OR (',' || COALESCE(v.commitments::text, '') || ',') LIKE '%,' || @commitment_txid || ',%');
+WHERE v.swept = false AND v.commitment_txid = @commitment_txid
+UNION
+SELECT v.txid AS vtxo_txid, v.vout AS vtxo_vout
+FROM vtxo_vw v
+JOIN vtxo_commitment_txid vc ON vc.vtxo_txid = v.txid AND vc.vtxo_vout = v.vout
+WHERE v.swept = false AND vc.commitment_txid = @commitment_txid;
+
+-- The set form of the query above, for the startup reconciliation.
+-- name: SelectSweepableVtxoOutpointsByCommitmentTxids :many
+SELECT v.txid AS vtxo_txid, v.vout AS vtxo_vout
+FROM vtxo_vw v
+WHERE v.swept = false AND v.commitment_txid = ANY(@commitment_txids::text[])
+UNION
+SELECT v.txid AS vtxo_txid, v.vout AS vtxo_vout
+FROM vtxo_vw v
+JOIN vtxo_commitment_txid vc ON vc.vtxo_txid = v.txid AND vc.vtxo_vout = v.vout
+WHERE v.swept = false AND vc.commitment_txid = ANY(@commitment_txids::text[]);
 
 -- name: SelectVtxosOutpointsByArkTxidRecursive :many
 -- Returns the seed outpoint (txid, vout) and all VTXOs descending from it
@@ -391,17 +523,6 @@ ORDER BY depth, txid, vout;
 -- name: SelectSweepableUnrolledVtxos :many
 SELECT sqlc.embed(vtxo_vw) FROM vtxo_vw WHERE spent = true AND unrolled = true AND swept = false AND COALESCE(settled_by, '') = '';
 
--- name: SelectPendingSpentVtxosWithPubkeys :many
-SELECT v.*
-FROM vtxo_vw v
-WHERE v.spent = TRUE AND v.unrolled = FALSE and COALESCE(v.settled_by, '') = ''
-    AND v.pubkey = ANY($1::varchar[])
-    AND v.ark_txid IS NOT NULL AND NOT EXISTS (
-        SELECT 1 FROM vtxo AS o WHERE o.txid = v.ark_txid
-    )
-    AND v.updated_at >= @after::bigint
-    AND (@before::bigint = 0 OR v.updated_at <= @before::bigint);
-
 -- name: SelectPendingSpentVtxo :many
 SELECT v.*
 FROM vtxo_vw v
@@ -410,6 +531,19 @@ WHERE v.txid = @txid AND v.vout = @vout
     AND v.ark_txid IS NOT NULL AND NOT EXISTS (
         SELECT 1 FROM vtxo AS o WHERE o.txid = v.ark_txid
     );
+
+-- Batch form of SelectPendingSpentVtxo.
+-- name: SelectPendingSpentVtxosByOutpoints :many
+SELECT v.*
+FROM vtxo_vw v
+WHERE (v.txid, v.vout) IN (
+        SELECT unnest(@txids::text[]), unnest(@vouts::integer[])
+    )
+    AND v.spent = TRUE AND v.unrolled = FALSE and COALESCE(v.settled_by, '') = ''
+    AND v.ark_txid IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM vtxo AS o WHERE o.txid = v.ark_txid
+    )
+ORDER BY v.created_at DESC;
 
 -- name: UpsertConviction :exec
 INSERT INTO conviction (
@@ -423,9 +557,9 @@ ON CONFLICT(id) DO UPDATE SET
 -- name: SelectConviction :one
 SELECT * FROM conviction WHERE id = @id;
 
--- name: SelectActiveScriptConvictions :many
+-- name: SelectActiveScriptsConvictions :many
 SELECT * FROM conviction 
-WHERE script = @script 
+WHERE script = ANY(@scripts::text[])
 AND pardoned = false 
 AND (expires_at IS NULL OR expires_at > @expires_at)
 ORDER BY created_at ASC;
@@ -550,7 +684,7 @@ ON CONFLICT(txid, vout) DO NOTHING;
 INSERT INTO settings (
     id,
     session_duration, unrolled_vtxo_min_expiry_margin,
-    ban_threshold, ban_duration,
+    ban_threshold, ban_duration, finalization_lock_ttl,
     unilateral_exit_delay, public_unilateral_exit_delay,
     checkpoint_exit_delay, boarding_exit_delay, vtxo_tree_expiry,
     round_min_participants_count, round_max_participants_count,
@@ -570,7 +704,7 @@ INSERT INTO settings (
 ) VALUES (
     1,
     @session_duration, @unrolled_vtxo_min_expiry_margin,
-    @ban_threshold, @ban_duration,
+    @ban_threshold, @ban_duration, @finalization_lock_ttl,
     @unilateral_exit_delay, @public_unilateral_exit_delay,
     @checkpoint_exit_delay, @boarding_exit_delay, @vtxo_tree_expiry,
     @round_min_participants_count, @round_max_participants_count,
@@ -593,6 +727,7 @@ ON CONFLICT(id) DO UPDATE SET
     unrolled_vtxo_min_expiry_margin = EXCLUDED.unrolled_vtxo_min_expiry_margin,
     ban_threshold = EXCLUDED.ban_threshold,
     ban_duration = EXCLUDED.ban_duration,
+    finalization_lock_ttl = EXCLUDED.finalization_lock_ttl,
     unilateral_exit_delay = EXCLUDED.unilateral_exit_delay,
     public_unilateral_exit_delay = EXCLUDED.public_unilateral_exit_delay,
     checkpoint_exit_delay = EXCLUDED.checkpoint_exit_delay,
@@ -685,3 +820,52 @@ SELECT d.id, d.txid, d.sweep_at,
     ) AS BIGINT) AS vtxo_count
 FROM due d
 ORDER BY d.sweep_at ASC;
+
+-- name: InsertOnchainTx :exec
+INSERT INTO onchain_tx (txid, tx)
+VALUES (@txid, @tx);
+
+-- name: SelectOnchainTxs :many
+SELECT tx FROM onchain_tx WHERE txid = ANY(@txids::varchar[]);
+
+-- name: InsertUtxo :exec
+INSERT INTO utxo (txid, vout, pubkey, amount, spent_by, created_at)
+VALUES (@txid, @vout, @pubkey, @amount, @spent_by, @created_at);
+
+-- name: UpdateUtxo :execrows
+UPDATE utxo SET spend_confirmed_at_time = @spend_confirmed_at_time, spend_confirmed_at_height = @spend_confirmed_at_height
+WHERE txid = @txid AND vout = @vout AND spend_confirmed_at_time IS NULL;
+
+-- name: SelectUtxosByOutpoints :many
+SELECT * FROM utxo_vw
+WHERE (txid, vout) IN (
+    SELECT unnest(@txids::text[]), unnest(@vouts::integer[])
+)
+ORDER BY txid, vout;
+
+-- name: SelectUnconfirmedUtxosWithSpendingTxid :many
+SELECT * FROM utxo_vw
+WHERE spend_confirmed_at_time IS NULL AND spend_confirmed_at_height IS NULL AND spent_by = @txid;
+
+-- name: SelectUnconfirmedSpentUtxos :many
+SELECT sqlc.embed(u),
+    EXISTS (SELECT 1 FROM onchain_tx o WHERE o.txid = u.spent_by) AS is_cosigned
+FROM utxo_vw u
+WHERE u.spend_confirmed_at_time IS NULL AND u.spend_confirmed_at_height IS NULL;
+
+-- Paged, filtered utxo query by pubkeys.
+-- name: SelectUtxosWithPubkeysPage :many
+WITH matching AS (
+    SELECT DISTINCT u.txid, u.vout, u.created_at
+    FROM utxo_vw u
+    WHERE u.pubkey = ANY(@pubkeys::varchar[])
+), page AS (
+    SELECT m.txid, m.vout, m.created_at, COUNT(*) OVER ()::integer AS total
+    FROM matching m
+    ORDER BY m.created_at DESC, m.txid, m.vout
+    LIMIT (CASE WHEN @lim::integer <= 0 THEN NULL ELSE @lim::integer END)
+    OFFSET @off::integer
+)
+SELECT sqlc.embed(utxo_vw), page.total FROM utxo_vw
+JOIN page ON utxo_vw.txid = page.txid AND utxo_vw.vout = page.vout
+ORDER BY page.created_at DESC, page.txid, page.vout;

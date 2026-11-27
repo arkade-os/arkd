@@ -5,17 +5,20 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 
 	"github.com/arkade-os/arkd/internal/core/domain"
+	arklib "github.com/arkade-os/arkd/pkg/ark-lib"
 	"github.com/arkade-os/arkd/pkg/ark-lib/tree"
+	"github.com/arkade-os/arkd/pkg/ark-lib/txsigner"
 	"github.com/arkade-os/arkd/pkg/ark-lib/txutils"
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/btcutil/psbt"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/txscript"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/psbt/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/input"
 	"github.com/lightningnetwork/lnd/lntypes"
 	"github.com/lightningnetwork/lnd/lnwallet/chainfee"
@@ -71,9 +74,12 @@ func (k *keyedMutex) lock(key string) func() {
 // was spent offchain. Otherwise, the forfeit tx created and signed during the batch execution is
 // broadcasted.
 func (s *service) reactToFraud(ctx context.Context, vtxo domain.Vtxo, locks *keyedMutex) error {
+	if _, err := waitForConfirmation(ctx, vtxo.Txid, s.wallet); err != nil {
+		return fmt.Errorf("failed to wait for confirmation of vtxo %s: %s", vtxo.Outpoint, err)
+	}
+
 	// If the vtxo wasn't settled we must broadcast a checkpoint tx.
 	if !vtxo.IsSettled() {
-
 		// lock by outpoint to defend against duplicate notification
 		unlock := locks.lock(vtxo.Outpoint.String())
 		defer unlock()
@@ -99,6 +105,26 @@ func (s *service) reactToFraud(ctx context.Context, vtxo domain.Vtxo, locks *key
 					log.WithError(err).Errorf("failed to get current block time: %s", err)
 					return
 				}
+			} else {
+				// Track the unrolled vtxo as spent and confirmed.
+				if err := s.repoManager.CosignedUtxos().UpdateUtxos(ctx, []domain.Utxo{{
+					Outpoint: vtxo.Outpoint,
+					Spend: domain.UtxoSpend{
+						Txid:              vtxo.SpentBy,
+						ConfirmedAtTime:   blockTimestamp.Time,
+						ConfirmedAtHeight: uint64(blockTimestamp.Height),
+					},
+				}}); err != nil {
+					log.WithError(err).Warnf(
+						"failed to confirm spend of unrolled vtxo %s by checkpoint tx %s",
+						vtxo.Outpoint, vtxo.SpentBy,
+					)
+				} else {
+					log.Debugf(
+						"confirmed spend of unrolled vtxo %s by checkpoint tx %s in block %d",
+						vtxo.Outpoint, vtxo.SpentBy, blockTimestamp.Height,
+					)
+				}
 			}
 			if err := s.sweeper.scheduleCheckpointSweep(
 				vtxo.Outpoint, ptx, blockTimestamp,
@@ -120,6 +146,35 @@ func (s *service) reactToFraud(ctx context.Context, vtxo domain.Vtxo, locks *key
 		return fmt.Errorf("failed to broadcast forfeit tx: %s", err)
 	}
 
+	// Watch the confirmation of the forfeit tx to update the utxo record accordingly.
+	go func(ctx context.Context) {
+		blockTimestamp, err := waitForConfirmation(ctx, vtxo.SpentBy, s.wallet)
+		if err != nil {
+			log.WithError(err).Warnf(
+				"failed to wait for confirmation of forfeit tx %s", vtxo.SpentBy,
+			)
+			return
+		}
+		if err := s.repoManager.CosignedUtxos().UpdateUtxos(ctx, []domain.Utxo{{
+			Outpoint: vtxo.Outpoint,
+			Spend: domain.UtxoSpend{
+				Txid:              vtxo.SpentBy,
+				ConfirmedAtTime:   blockTimestamp.Time,
+				ConfirmedAtHeight: uint64(blockTimestamp.Height),
+			},
+		}}); err != nil {
+			log.WithError(err).Warnf(
+				"failed to confirm spend of unrolled vtxo %s by forfeit tx %s",
+				vtxo.Outpoint, vtxo.SpentBy,
+			)
+			return
+		}
+		log.Debugf(
+			"confirmed spend of unrolled vtxo %s by forfeit tx %s in block %d",
+			vtxo.Outpoint, vtxo.SpentBy, blockTimestamp.Height,
+		)
+	}(context.WithoutCancel(ctx))
+
 	return nil
 }
 
@@ -130,8 +185,7 @@ func (s *service) reactToFraud(ctx context.Context, vtxo domain.Vtxo, locks *key
 // To react to this attack, the relative offchain tx is fetched from db, then the fully signed
 // checkpoint tx is finalized and broadcasted as soon as the vtxo hit the blockchain.
 func (s *service) broadcastCheckpointTx(
-	ctx context.Context,
-	vtxo domain.Vtxo,
+	ctx context.Context, vtxo domain.Vtxo,
 ) (*psbt.Packet, error) {
 	txs, err := s.repoManager.Rounds().GetTxsWithTxids(ctx, []string{vtxo.SpentBy})
 	if err != nil {
@@ -142,7 +196,12 @@ func (s *service) broadcastCheckpointTx(
 	}
 
 	checkpointB64 := txs[0]
-	txHex, err := s.builder.FinalizeAndExtract(checkpointB64)
+	checkpointPtx, err := psbt.NewFromRawBytes(strings.NewReader(checkpointB64), true)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse checkpoint tx: %s", err)
+	}
+
+	txHex, err := txsigner.ExtractFinalizedTx(checkpointPtx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to finalize checkpoint tx: %s", err)
 	}
@@ -161,7 +220,7 @@ func (s *service) broadcastCheckpointTx(
 		return nil, fmt.Errorf("failed to broadcast checkpoint package: %s", err)
 	}
 
-	log.Debugf("broadcasted checkpoint tx %s", checkpointTx.TxHash().String())
+	log.Infof("broadcasted checkpoint tx %s", checkpointTx.TxHash().String())
 
 	return psbt.NewFromRawBytes(strings.NewReader(checkpointB64), true)
 }
@@ -218,15 +277,17 @@ func (s *service) broadcastForfeitTx(ctx context.Context, vtxo domain.Vtxo) erro
 	// without the operator's half.
 	signedForfeitTx := forfeitTxB64
 	if !domain.ForfeitTxReadyToBroadcast(forfeitTx) {
-		signedForfeitTx, err = s.signer.SignTransactionTapscript(ctx, forfeitTxB64, nil)
+		signedForfeitTx, err = s.signer.SignTransaction(ctx, forfeitTxB64, nil)
 		if err != nil {
 			return fmt.Errorf("failed to sign forfeit tx: %s", err)
 		}
 	}
 
-	forfeitTxHex, err := s.builder.FinalizeAndExtract(signedForfeitTx)
+	// The wallet also signs the vtxo input with its forfeit key. The finalizer
+	// ignores it as long as that key is not in the forfeit closure.
+	forfeitTxHex, err := s.wallet.SignTransaction(ctx, signedForfeitTx, true)
 	if err != nil {
-		return fmt.Errorf("failed to finalize forfeit tx: %s", err)
+		return fmt.Errorf("failed to sign forfeit connector input: %s", err)
 	}
 
 	var forfeit wire.MsgTx
@@ -240,11 +301,69 @@ func (s *service) broadcastForfeitTx(ctx context.Context, vtxo domain.Vtxo) erro
 	}
 
 	if _, err = s.wallet.BroadcastTransaction(ctx, forfeitTxHex, childForfeit); err != nil {
-		return fmt.Errorf("failed to broadcast forfeit tx: %s", err)
+		if !strings.Contains(err.Error(), "transaction failed") {
+			return fmt.Errorf("failed to broadcast forfeit tx: %w", err)
+		}
+		log.WithError(err).
+			Warnf("forfeit tx %s rejected, rebuilding and retrying", forfeit.TxHash())
+
+		rebuilt, err := s.rebuildForfeitTx(ctx, vtxo, round.Connectors, forfeitTxB64)
+		if err != nil {
+			return fmt.Errorf("failed to rebuild forfeit tx: %w", err)
+		}
+		signed, err := s.signer.SignTransaction(ctx, rebuilt, nil)
+		if err != nil {
+			return fmt.Errorf("failed to sign rebuilt forfeit tx: %w", err)
+		}
+		forfeitTxHex, err = s.wallet.SignTransaction(ctx, signed, true)
+		if err != nil {
+			return fmt.Errorf("failed to sign rebuilt forfeit connector input: %w", err)
+		}
+		// The rebuild preserves the txid, so the child still spends the same anchor.
+		if _, err := s.wallet.BroadcastTransaction(ctx, forfeitTxHex, childForfeit); err != nil {
+			return fmt.Errorf("failed to broadcast rebuilt forfeit tx: %w", err)
+		}
 	}
 
-	log.Debugf("broadcasted forfeit tx %s", forfeit.TxHash().String())
+	log.Infof("broadcasted forfeit tx %s", forfeit.TxHash().String())
 	return nil
+}
+
+// rebuildForfeitTx keeps the VTXO spending proof and other parties' signatures,
+// discarding operator signatures and metadata before asking the signer to retry.
+func (s *service) rebuildForfeitTx(
+	ctx context.Context, vtxo domain.Vtxo, connectors tree.FlatTxTree, forfeitTx string,
+) (string, error) {
+	verified, err := s.builder.VerifyAndRebuildForfeitTxs(
+		[]domain.Vtxo{vtxo},
+		connectors,
+		[]string{forfeitTx},
+	)
+	if err != nil {
+		return "", err
+	}
+	forfeit, ok := verified[vtxo.Outpoint]
+	if !ok {
+		return "", fmt.Errorf("rebuilt forfeit tx not found for vtxo %s", vtxo.Outpoint)
+	}
+	rebuilt, err := psbt.NewFromRawBytes(strings.NewReader(forfeit.Tx), true)
+	if err != nil {
+		return "", err
+	}
+	operatorKeys, err := s.operatorXOnlyKeys(ctx)
+	if err != nil {
+		return "", err
+	}
+	for i := range rebuilt.Inputs {
+		rebuilt.Inputs[i].TaprootScriptSpendSig = slices.DeleteFunc(
+			rebuilt.Inputs[i].TaprootScriptSpendSig, func(sig *psbt.TaprootScriptSpendSig) bool {
+				return slices.ContainsFunc(operatorKeys, func(key []byte) bool {
+					return bytes.Equal(sig.XOnlyPubKey, key)
+				})
+			},
+		)
+	}
+	return rebuilt.B64Encode()
 }
 
 // broadcastConnectorBranch broadcasts the connector branch of txs until the target connector
@@ -386,7 +505,7 @@ func (s *service) bumpAnchorTx(
 		return "", fmt.Errorf("wallet was unable to generate new address to bump anchor tx")
 	}
 
-	addr, err := btcutil.DecodeAddress(addresses[0], nil)
+	addr, err := arklib.DecodeBitcoinAddress(addresses[0], nil)
 	if err != nil {
 		return "", err
 	}
@@ -424,7 +543,7 @@ func (s *service) bumpAnchorTx(
 		return "", err
 	}
 
-	ptx.Inputs[0].WitnessUtxo = txutils.AnchorOutput()
+	ptx.Inputs[0].WitnessUtxo = parent.TxOut[anchor.Index]
 
 	b64, err := ptx.B64Encode()
 	if err != nil {

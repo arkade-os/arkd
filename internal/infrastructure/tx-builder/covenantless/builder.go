@@ -12,16 +12,18 @@ import (
 	arklib "github.com/arkade-os/arkd/pkg/ark-lib"
 	"github.com/arkade-os/arkd/pkg/ark-lib/script"
 	"github.com/arkade-os/arkd/pkg/ark-lib/tree"
+	"github.com/arkade-os/arkd/pkg/ark-lib/txsigner"
 	"github.com/arkade-os/arkd/pkg/ark-lib/txutils"
+	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/btcutil/psbt"
-	"github.com/btcsuite/btcd/chaincfg"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/txscript"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/psbt/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 
 	log "github.com/sirupsen/logrus"
 )
@@ -172,6 +174,10 @@ func (b *txBuilder) verifyTapscriptPartialSigs(
 			return false, nil, err
 		}
 
+		if err := script.VerifyControlBlockInternalKey(controlBlock); err != nil {
+			return false, nil, fmt.Errorf("invalid control block for input %d: %w", index, err)
+		}
+
 		rootHash := controlBlock.RootHash(tapLeaf.Script)
 		tapKeyFromControlBlock := txscript.ComputeTaprootOutputKey(
 			script.UnspendableKey(), rootHash[:],
@@ -241,40 +247,6 @@ func (b *txBuilder) verifyTapscriptPartialSigs(
 	return true, ptx, nil
 }
 
-func (b *txBuilder) FinalizeAndExtract(tx string) (string, error) {
-	ptx, err := psbt.NewFromRawBytes(strings.NewReader(tx), true)
-	if err != nil {
-		return "", err
-	}
-
-	for i, in := range ptx.Inputs {
-		isTaproot := txscript.IsPayToTaproot(in.WitnessUtxo.PkScript)
-		if isTaproot && len(in.TaprootLeafScript) > 0 {
-			if err := script.FinalizeVtxoScript(ptx, i); err != nil {
-				return "", err
-			}
-			continue
-		}
-
-		if err := psbt.Finalize(ptx, i); err != nil {
-			return "", fmt.Errorf("failed to finalize input %d: %w", i, err)
-		}
-	}
-
-	signed, err := psbt.Extract(ptx)
-	if err != nil {
-		return "", err
-	}
-
-	var serialized bytes.Buffer
-
-	if err := signed.Serialize(&serialized); err != nil {
-		return "", err
-	}
-
-	return hex.EncodeToString(serialized.Bytes()), nil
-}
-
 func (b *txBuilder) BuildSweepTx(inputs []ports.TxInput) (
 	txid, signedSweepTx string, err error,
 ) {
@@ -282,7 +254,15 @@ func (b *txBuilder) BuildSweepTx(inputs []ports.TxInput) (
 	return sweepTransaction(ctx, b.wallet, inputs)
 }
 
-func (b *txBuilder) VerifyForfeitTxs(
+func (b *txBuilder) FinalizeAndExtract(tx string) (string, error) {
+	ptx, err := psbt.NewFromRawBytes(strings.NewReader(tx), true)
+	if err != nil {
+		return "", err
+	}
+	return txsigner.ExtractFinalizedTx(ptx)
+}
+
+func (b *txBuilder) VerifyAndRebuildForfeitTxs(
 	vtxos []domain.Vtxo, connectors tree.FlatTxTree, forfeitTxs []string,
 ) (map[domain.Outpoint]ports.ValidForfeitTx, error) {
 	connectorsLeaves := tree.FlatTxTree(connectors).Leaves()
@@ -325,7 +305,7 @@ func (b *txBuilder) VerifyForfeitTxs(
 		var vtxoInput, connectorInput *wire.TxIn
 		var vtxoTapscript *psbt.TaprootTapLeafScript
 		var connectorOutput *wire.TxOut
-		var vtxoFirst bool
+		var vtxoInputIndex int
 
 		// search for the connector output and the vtxo input in the tx
 		for i, input := range tx.UnsignedTx.TxIn {
@@ -346,11 +326,7 @@ func (b *txBuilder) VerifyForfeitTxs(
 					connectorOutput = connectorTx.UnsignedTx.TxOut[input.PreviousOutPoint.Index]
 
 					// the vtxo input is the other input in the tx
-					vtxoInputIndex := 0
-					if i == 0 {
-						vtxoInputIndex = 1
-					}
-					vtxoFirst = vtxoInputIndex == 0
+					vtxoInputIndex = 1 - i
 					vtxoInput = tx.UnsignedTx.TxIn[vtxoInputIndex]
 					connectorInput = tx.UnsignedTx.TxIn[i]
 
@@ -469,7 +445,7 @@ func (b *txBuilder) VerifyForfeitTxs(
 			txLocktime = *locktime
 		}
 
-		if vtxoFirst {
+		if vtxoInputIndex == 0 {
 			inputs = []*wire.OutPoint{
 				&vtxoInput.PreviousOutPoint, &connectorInput.PreviousOutPoint,
 			}
@@ -523,8 +499,32 @@ func (b *txBuilder) VerifyForfeitTxs(
 			}
 		}
 
+		// Carry only the VTXO spending proof into the server-built PSBT.
+		// Other client metadata must never reach the signer.
+		rebuilt.Inputs[vtxoInputIndex].TaprootLeafScript = []*psbt.TaprootTapLeafScript{
+			vtxoTapscript,
+		}
+		rebuilt.Inputs[vtxoInputIndex].TaprootScriptSpendSig = tx.Inputs[vtxoInputIndex].TaprootScriptSpendSig
+		if _, ok := closure.(*script.ConditionMultisigClosure); ok {
+			witness, err := txutils.GetArkPsbtConditionWitness(tx, vtxoInputIndex)
+			if err != nil {
+				return nil, err
+			}
+			if witness != nil {
+				if err := txutils.SetArkPsbtField(
+					rebuilt, vtxoInputIndex, txutils.ConditionWitnessField, witness,
+				); err != nil {
+					return nil, err
+				}
+			}
+		}
+		rebuiltTx, err := rebuilt.B64Encode()
+		if err != nil {
+			return nil, err
+		}
+
 		validForfeitTxs[vtxoKey] = ports.ValidForfeitTx{
-			Tx: forfeitTx,
+			Tx: rebuiltTx,
 			Connector: domain.Outpoint{
 				Txid: connectorInput.PreviousOutPoint.Hash.String(),
 				VOut: connectorInput.PreviousOutPoint.Index,
@@ -593,7 +593,10 @@ func (b *txBuilder) BuildCommitmentTx(
 			return "", nil, "", nil, err
 		}
 
-		connectorAddress, err := btcutil.DecodeAddress(nextConnectorAddress, b.onchainNetwork())
+		connectorAddress, err := arklib.DecodeBitcoinAddress(
+			nextConnectorAddress,
+			b.onchainNetwork(),
+		)
 		if err != nil {
 			return "", nil, "", nil, err
 		}
@@ -856,7 +859,7 @@ func (b *txBuilder) createCommitmentTx(
 			return nil, err
 		}
 
-		changeAddress, err := btcutil.DecodeAddress(changeAddresses[0], b.onchainNetwork())
+		changeAddress, err := arklib.DecodeBitcoinAddress(changeAddresses[0], b.onchainNetwork())
 		if err != nil {
 			return nil, err
 		}
@@ -1268,13 +1271,13 @@ func (b *txBuilder) getForfeitScript() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	pubkeyHash := btcutil.Hash160(forfeitPubkey.SerializeCompressed())
-	forfeitAddr, err := btcutil.NewAddressWitnessPubKeyHash(pubkeyHash, b.onchainNetwork())
+	pubkeyHash := address.Hash160(forfeitPubkey.SerializeCompressed())
+	forfeitAddr, err := address.NewAddressWitnessPubKeyHash(pubkeyHash, b.onchainNetwork())
 	if err != nil {
 		return nil, err
 	}
 
-	addr, err := btcutil.DecodeAddress(forfeitAddr.String(), nil)
+	addr, err := arklib.DecodeBitcoinAddress(forfeitAddr.String(), nil)
 	if err != nil {
 		return nil, err
 	}

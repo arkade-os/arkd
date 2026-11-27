@@ -30,15 +30,15 @@ import (
 	identityinmemorystore "github.com/arkade-os/arkd/pkg/client-wallet/identity/store/inmemory"
 	"github.com/arkade-os/arkd/pkg/client-wallet/store"
 	"github.com/arkade-os/arkd/pkg/client-wallet/types"
+	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr/musig2"
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/btcutil/psbt"
-	"github.com/btcsuite/btcd/chaincfg"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/txscript"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/psbt/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -318,27 +318,44 @@ func sendOffChainBounded(
 }
 
 // waitForOnchainUtxos blocks until the explorer reports at least n utxos for
-// addr and returns them.
-func waitForOnchainUtxos(t *testing.T, addr string, n int) []clientlib.ExplorerUtxo {
+// addr, counting only confirmed ones if confirmed is set, and returns all of
+// them.
+func waitForOnchainUtxos(
+	t *testing.T, addr string, n int, confirmed bool,
+) []clientlib.ExplorerUtxo {
 	t.Helper()
 
+	what := "utxo(s)"
+	if confirmed {
+		what = "confirmed utxo(s)"
+	}
+
 	var utxos []clientlib.ExplorerUtxo
-	waitUntil(t, chainWait, fmt.Sprintf("%d utxo(s) at %s", n, addr), func(ctx context.Context) error {
+	waitUntil(t, chainWait, fmt.Sprintf("%d %s at %s", n, what, addr), func(ctx context.Context) error {
 		found, err := testExplorer.GetUtxos([]string{addr})
 		if err != nil {
 			return err
 		}
 		utxos = found
-		if len(found) < n {
-			return fmt.Errorf("only %d utxo(s) indexed", len(found))
+		count := len(found)
+		if confirmed {
+			count = 0
+			for _, u := range found {
+				if u.Status.Confirmed {
+					count++
+				}
+			}
+		}
+		if count < n {
+			return fmt.Errorf("only %d %s indexed", count, what)
 		}
 		return nil
 	})
 	return utxos
 }
 
-// faucetOnchainAndWait faucets addr and blocks until the explorer has indexed
-// the new utxo, so that a wallet reading the explorer can actually see it.
+// faucetOnchainAndWait faucets addr and blocks until the explorer reports the
+// new utxo as confirmed, so that a wallet reading the explorer can spend it.
 func faucetOnchainAndWait(t *testing.T, addr string, amount float64) {
 	t.Helper()
 
@@ -346,7 +363,19 @@ func faucetOnchainAndWait(t *testing.T, addr string, amount float64) {
 	require.NoError(t, err)
 
 	faucetOnchain(t, addr, amount)
-	waitForOnchainUtxos(t, addr, len(before)+1)
+	waitForOnchainUtxos(t, addr, len(before)+1, true)
+}
+
+// sendOnchainAndWait faucets addr without mining a block and waits until the explorer has
+// indexed the new utxo, so that a wallet reading the explorer can actually see it.
+func sendOnchainAndWait(t *testing.T, addr string, amount float64) {
+	t.Helper()
+
+	before, err := testExplorer.GetUtxos([]string{addr})
+	require.NoError(t, err)
+
+	sendOnchain(t, addr, amount)
+	waitForOnchainUtxos(t, addr, len(before)+1, false)
 }
 
 // waitForOffchainBalance blocks until the wallet reports at least min sats
@@ -599,10 +628,41 @@ func waitForOutspend(t *testing.T, explorer clientlib.Explorer, txid string, vou
 	})
 }
 
+// waitForTxConfirmed waits until the explorer reports the tx confirmed.
+func waitForTxConfirmed(t *testing.T, txid string) {
+	t.Helper()
+	waitUntil(t, chainWait, fmt.Sprintf("tx %s to confirm", txid), func(context.Context) error {
+		confirmed, _, err := testExplorer.GetTxBlockTime(txid)
+		if err != nil {
+			return err
+		}
+		if !confirmed {
+			return fmt.Errorf("tx %s still unconfirmed", txid)
+		}
+		return nil
+	})
+}
+
 func generateBlocks(n int) error {
 	_, err := runCommand("nigiri", "rpc", "--generate", fmt.Sprintf("%d", n))
 	return err
 }
+
+// generateEmptyBlocks mines n blocks with no transactions, leaving the mempool untouched.
+func generateEmptyBlocks(n int) error {
+	addr, err := runCommand("nigiri", "rpc", "getnewaddress")
+	if err != nil {
+		return err
+	}
+	addr = strings.TrimSpace(addr)
+	for range n {
+		if _, err := runCommand("nigiri", "rpc", "generateblock", addr, "[]"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func getBlockHeight() (uint32, error) {
 	out, err := runCommand("nigiri", "rpc", "getblockcount")
 	if err != nil {
@@ -709,6 +769,20 @@ func bumpAndBroadcastTx(t *testing.T, tx string, explorer clientlib.Explorer) {
 
 	err = generateBlocks(1)
 	require.NoError(t, err)
+
+	// Wait for the explorer to track the tx confirmation.
+	txid := transaction.TxHash().String()
+	waitUntil(t, chainWait, fmt.Sprintf("explorer to confirm tx %s", txid),
+		func(context.Context) error {
+			confirmed, _, err := explorer.GetTxBlockTime(txid)
+			if err != nil {
+				return err
+			}
+			if !confirmed {
+				return fmt.Errorf("tx %s still unconfirmed", txid)
+			}
+			return nil
+		})
 }
 
 // bumpAnchorTx is crafting and signing a transaction bumping the fees for a given tx with P2A output
@@ -718,7 +792,7 @@ func bumpAnchorTx(t *testing.T, parent *wire.MsgTx, explorerSvc clientlib.Explor
 	require.NoError(t, err)
 
 	tapKey := txscript.ComputeTaprootKeyNoScript(randomPrivKey.PubKey())
-	addr, err := btcutil.NewAddressTaproot(
+	addr, err := address.NewAddressTaproot(
 		schnorr.SerializePubKey(tapKey), &chaincfg.RegressionNetParams,
 	)
 	require.NoError(t, err)
@@ -778,7 +852,7 @@ func bumpAnchorTx(t *testing.T, parent *wire.MsgTx, explorerSvc clientlib.Explor
 	)
 	require.NoError(t, err)
 
-	ptx.Inputs[0].WitnessUtxo = txutils.AnchorOutput()
+	ptx.Inputs[0].WitnessUtxo = parent.TxOut[anchor.Index]
 	ptx.Inputs[1].WitnessUtxo = &wire.TxOut{
 		Value:    int64(selectedCoins[0].Amount),
 		PkScript: pkScript,
@@ -788,7 +862,7 @@ func bumpAnchorTx(t *testing.T, parent *wire.MsgTx, explorerSvc clientlib.Explor
 	require.NoError(t, err)
 
 	prevoutFetcher := txscript.NewMultiPrevOutFetcher(map[wire.OutPoint]*wire.TxOut{
-		*anchor: txutils.AnchorOutput(),
+		*anchor: parent.TxOut[anchor.Index],
 		{
 			Hash:  *coinTxHash,
 			Index: selectedCoins[0].Vout,
@@ -919,6 +993,11 @@ func generateNote(t *testing.T, amount uint64) string {
 	}
 
 	return noteResp.Notes[0]
+}
+
+func sendOnchain(t *testing.T, address string, amount float64) {
+	_, err := runCommand("nigiri", "rpc", "sendtoaddress", address, fmt.Sprintf("%.8f", amount))
+	require.NoError(t, err)
 }
 
 func faucetOnchain(t *testing.T, address string, amount float64) {
@@ -1152,6 +1231,7 @@ type roundSettings struct {
 type adminSettings struct {
 	RoundMinParticipantsCount string `json:"roundMinParticipantsCount"`
 	SessionDuration           string `json:"sessionDuration"`
+	BanThreshold              string `json:"banThreshold"`
 }
 
 type adminSettingsResponse struct {
@@ -1204,6 +1284,59 @@ func updateRoundMinParticipants(count int64) error {
 	url := fmt.Sprintf("%s/v1/admin/settings", adminUrl)
 	if err := post(adminHttpClient, url, body, "updateSettings"); err != nil {
 		return fmt.Errorf("failed to update round min participants count: %s", err)
+	}
+
+	return nil
+}
+
+// getBanThreshold returns the server's current ban threshold, for tests that
+// raise it and restore it afterwards.
+func getBanThreshold() (int64, error) {
+	adminHttpClient := &http.Client{
+		Timeout: 15 * time.Second,
+	}
+
+	url := fmt.Sprintf("%s/v1/admin/settings", adminUrl)
+	resp, err := get[adminSettingsResponse](adminHttpClient, url, "settings")
+	if err != nil {
+		return 0, fmt.Errorf("failed to get settings: %w", err)
+	}
+
+	threshold, err := parseSettingsInt(resp.Settings.BanThreshold)
+	if err != nil {
+		return 0, fmt.Errorf("invalid ban threshold: %w", err)
+	}
+
+	return threshold, nil
+}
+
+func updateBanThreshold(threshold int64) error {
+	adminHttpClient := &http.Client{
+		Timeout: 15 * time.Second,
+	}
+
+	body := fmt.Sprintf(`{"settings": {"banThreshold": "%d"}}`, threshold)
+
+	url := fmt.Sprintf("%s/v1/admin/settings", adminUrl)
+	if err := post(adminHttpClient, url, body, "updateSettings"); err != nil {
+		return fmt.Errorf("failed to update ban threshold: %s", err)
+	}
+
+	return nil
+}
+
+// banScript bans a script through the BanScript admin RPC, creating the same
+// manual-ban conviction the admin API creates for operators.
+func banScript(script, reason string) error {
+	adminHttpClient := &http.Client{
+		Timeout: 15 * time.Second,
+	}
+
+	body := fmt.Sprintf(`{"script": "%s", "reason": "%s"}`, script, reason)
+
+	url := fmt.Sprintf("%s/v1/admin/conviction/ban", adminUrl)
+	if err := post(adminHttpClient, url, body, "ban script"); err != nil {
+		return fmt.Errorf("failed to ban script %s: %s", script, err)
 	}
 
 	return nil
@@ -1314,36 +1447,22 @@ func postWithRetry(
 	return fmt.Errorf("timed out after %s retrying %s: %w", timeout, name, lastErr)
 }
 
-// recreate the arkd-wallet container with overridden signer keys, reusing the
-// named data volume so the seed persists, then unlock it and restart arkd so it
+// recreateArkdSigner restarts arkd-signer with the given keys, then arkd so it
 // re-fetches the signer pubkey.
-func recreateArkdWallet(signerKey, deprecated string) error {
+func recreateArkdSigner(secretKey, deprecated string) error {
 	env := []string{
-		"ARKD_WALLET_SIGNER_KEY=" + signerKey,
-		"ARKD_WALLET_DEPRECATED_SIGNER_KEYS=" + deprecated,
+		"ARKD_SIGNER_SECRET_KEY=" + secretKey,
+		"ARKD_SIGNER_DEPRECATED_KEYS=" + deprecated,
 	}
 	args := []string{
 		"compose", "-f", "../../../docker-compose.regtest.yml",
-		"up", "-d", "--force-recreate", "--no-deps", "arkd-wallet",
+		"up", "-d", "--force-recreate", "--no-build", "--no-deps", "arkd-signer",
 	}
 	if _, err := runCommandWithEnv(env, "docker", args...); err != nil {
-		return fmt.Errorf("failed to recreate arkd-wallet: %w", err)
+		return fmt.Errorf("failed to recreate arkd-signer: %w", err)
 	}
 
-	if err := unlockArkdWallet(); err != nil {
-		return err
-	}
-
-	// restartArkd waits for arkd to report ready, so there is nothing to wait
-	// on here beyond the wallet accepting the unlock.
 	return restartArkd()
-}
-
-func unlockArkdWallet() error {
-	adminHttpClient := &http.Client{Timeout: 15 * time.Second}
-	url := fmt.Sprintf("%s/v1/admin/wallet/unlock", adminUrl)
-	body := fmt.Sprintf(`{"password": "%s"}`, password)
-	return postWithRetry(adminHttpClient, url, body, "unlock", time.Minute)
 }
 
 func setupArkd() error {
@@ -2262,7 +2381,10 @@ type roundConviction struct {
 	Reason    string `json:"reason"`
 }
 
-const crimeBadMusig2Sig = "CRIME_TYPE_MUSIG2_INVALID_SIGNATURE"
+const (
+	crimeBadMusig2Sig    = "CRIME_TYPE_MUSIG2_INVALID_SIGNATURE"
+	crimeNonceSubmission = "CRIME_TYPE_MUSIG2_NONCE_SUBMISSION"
+)
 
 // bannedFor reports whether a script was banned for a specific crime.
 func bannedFor(convictions []roundConviction, script, crimeType string) bool {
@@ -2272,4 +2394,96 @@ func bannedFor(convictions []roundConviction, script, crimeType string) bool {
 		}
 	}
 	return false
+}
+
+// registerBatchIntent registers an intent that sends the vtxo back to the wallet with the given
+// cosigner key, and returns what is needed to join the batch with the production handler.
+func registerBatchIntent(
+	t *testing.T, client wallet.Wallet, vtxo clientlib.Vtxo,
+	cosignerKey string, signer tree.SignerSession,
+) (batchsession.JoinBatchArgs, batchsessionhandler.Handler) {
+	t.Helper()
+	ctx := t.Context()
+
+	_, addr, _, err := client.Receive(ctx)
+	require.NoError(t, err)
+	cfgData, err := client.GetConfigData(ctx)
+	require.NoError(t, err)
+
+	receivers := []clientlib.Receiver{{To: addr.Address, Amount: vtxo.Amount}}
+	intentId, err := client.RegisterIntent(
+		ctx, []clientlib.Vtxo{vtxo}, nil, nil, receivers, []string{cosignerKey},
+	)
+	require.NoError(t, err)
+
+	args := batchsession.JoinBatchArgs{
+		BaseArgs: batchsession.BaseArgs{
+			SignTx:  client.SignTransaction,
+			Vtxos:   []clientlib.Vtxo{vtxo},
+			Outputs: receivers,
+		},
+		TreeSigners:  []tree.SignerSession{signer},
+		IntentId:     intentId,
+		Client:       client.Client(),
+		ServerParams: *cfgData,
+	}
+	handler, err := batchsessionhandler.NewDefaultHandler(defaultHandlerArgs(args))
+	require.NoError(t, err)
+	return args, handler
+}
+
+// requireNonceConviction waits for the script to be convicted of not submitting its nonces in
+// the round. The ban runs in a goroutine once the nonce collection times out.
+func requireNonceConviction(t *testing.T, roundId, script string) {
+	t.Helper()
+
+	waitUntil(t, serverWait, "the nonce submission conviction", func(context.Context) error {
+		convictions, raw := convictionsByRound(t, roundId)
+		if !bannedFor(convictions, script, crimeNonceSubmission) {
+			return fmt.Errorf("%s not convicted: %s", script, raw)
+		}
+		return nil
+	})
+}
+
+// Faulty client used to make a client wallet submit forfeit txs spending connectors reserved for
+// outpoints of a different intent.
+type forfeitConnectorCollisionClient struct {
+	clientlib.Client
+	signTx    clientlib.SignFn
+	submitted bool
+	submitErr error
+}
+
+func (c *forfeitConnectorCollisionClient) SubmitSignedForfeitTxs(
+	ctx context.Context, txs []string, signedCommitmentTx string,
+) error {
+	if len(txs) != 2 {
+		return fmt.Errorf("expected 2 forfeits, got %d", len(txs))
+	}
+	first, err := psbt.NewFromRawBytes(strings.NewReader(txs[0]), true)
+	if err != nil {
+		return err
+	}
+	second, err := psbt.NewFromRawBytes(strings.NewReader(txs[1]), true)
+	if err != nil {
+		return err
+	}
+
+	second.UnsignedTx.TxIn[1].PreviousOutPoint = first.UnsignedTx.TxIn[1].PreviousOutPoint
+	second.Inputs[1] = first.Inputs[1]
+	// Changing the connector invalidates the VTXO signature; sign it again.
+	second.Inputs[0].TaprootScriptSpendSig = nil
+	unsigned, err := second.B64Encode()
+	if err != nil {
+		return err
+	}
+	txs[1], err = c.signTx(ctx, unsigned)
+	if err != nil {
+		return err
+	}
+
+	c.submitted = true
+	c.submitErr = c.Client.SubmitSignedForfeitTxs(ctx, txs, signedCommitmentTx)
+	return c.submitErr
 }

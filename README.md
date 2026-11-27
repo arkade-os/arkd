@@ -2,8 +2,7 @@
 
 [![GitHub release (latest by date)](https://img.shields.io/github/v/release/arkade-os/arkd)](https://github.com/arkade-os/arkd/releases)
 [![Docker Image](https://img.shields.io/badge/docker-ghcr.io%2Farkade--os%2Farkd-blue?logo=docker)](https://github.com/arkade-os/arkd/pkgs/container/arkd)
-[![Integration](https://github.com/arkade-os/arkd/actions/workflows/integration.yaml/badge.svg)](https://github.com/arkade-os/arkd/actions/workflows/integration.yaml)
-[![ci_unit](https://github.com/arkade-os/arkd/actions/workflows/unit.yaml/badge.svg)](https://github.com/arkade-os/arkd/actions/workflows/unit.yaml)
+[![ci](https://github.com/arkade-os/arkd/actions/workflows/ci.yaml/badge.svg)](https://github.com/arkade-os/arkd/actions/workflows/ci.yaml)
 [![GitHub](https://img.shields.io/github/license/arkade-os/arkd)](https://github.com/arkade-os/arkd/tree/master/LICENSE)
 ![Go Reference](https://pkg.go.dev/badge/github.com/arkade-os/arkd.svg)
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/arkade-os/arkd)
@@ -33,7 +32,7 @@ The Operator's role is designed with strict boundaries that ensure users always 
 * mutinynet
 * mainnet
 
-and makes use of [arkd-wallet](./pkg/arkd-wallet/), an on-chain wallet based on NBXplorer, as liquidity provider and optionally also as signer.
+and makes use of [arkd-wallet](./pkg/arkd-wallet/), an on-chain wallet based on NBXplorer, as liquidity provider, and [arkd-signer](./pkg/arkd-signer/) as the transaction signer.
 
 ## Usage Documentation
 
@@ -66,9 +65,9 @@ The `arkd` server can be configured using environment variables and the admin se
 | `ARKD_ADMIN_PORT`                   | Admin port (private) to listen on, fallback to service port if 0                | `7071`                         |
 | `ARKD_ENABLE_CHANNELZ`              | Expose gRPC channelz introspection; query via `grpc_cli` on the admin port      | `false`                        |
 | `ARKD_LOG_LEVEL`                    | Logging level (0-6, where 6 is trace)                                           | `4` (info)                     |
-| `ARKD_DB_TYPE`                      | Database type (postgres, sqlite, badger)                                        | `postgres`                     |
+| `ARKD_DB_TYPE`                      | Database type (postgres)                                                        | `postgres`                     |
 | `ARKD_PG_DB_URL`                    | Postgres connection url if `ARKD_DB_TYPE` is set to `postgres`                  | -                              |
-| `ARKD_EVENT_DB_TYPE`                | Event database type (postgres, badger)                                          | `postgres`                     |
+| `ARKD_EVENT_DB_TYPE`                | Event database type (postgres)                                                  | `postgres`                     |
 | `ARKD_PG_EVENT_DB_URL`              | Event database url if `ARKD_EVENT_DB_TYPE` is set to `postgres`                 | -                              |
 | `ARKD_PG_DB_AUTOCREATE`             | Toggles `postgres` database creation when it does not exist                     | `false`                        |
 | `ARKD_PG_DB_MAX_OPEN_CONN`          | Maximum number of open Postgres connections per pool                            | `50`                           |
@@ -76,14 +75,15 @@ The `arkd` server can be configured using environment variables and the admin se
 | `ARKD_PG_DB_CONN_MAX_IDLE_MINS`     | Maximum idle time for Postgres connections in minutes                           | `5`                            |
 | `ARKD_PG_DB_CONN_MAX_LIFE_MINS`     | Maximum lifetime for Postgres connections in minutes                            | `30`                           |
 | `ARKD_TX_BUILDER_TYPE`              | Transaction builder type (covenantless)                                         | `covenantless`                 |
-| `ARKD_LIVE_STORE_TYPE`              | Cache service type (redis, inmemory)                                            | `redis`                        |
+| `ARKD_LIVE_STORE_TYPE`              | Cache service type (redis)                                                      | `redis`                        |
 | `ARKD_REDIS_URL`                    | Redis db connection url if `ARKD_LIVE_STORE_TYPE` is set to `redis`             | -                              |
 | `ARKD_REDIS_NUM_OF_RETRIES`         | Maximum number of retries for Redis write operations in case of conflicts       | -                              |
+| `ARKD_FINALIZATION_LOCK_TTL`        | Initial offchain finalization lock TTL in seconds (positive; [first boot only](docs/settings.md)) | `300`               |
 | `ARKD_ESPLORA_URL`                  | Esplora API URL                                                                 | `https://blockstream.info/api` |
 | `ARKD_ARKADE_EXPLORER_URL`          | Arkade explorer URL                                                             | `https://arkade.space`         |
 | `ARKD_ALERT_MANAGER_URL`            | AlertManager URL for pushing alerts                                             | -                              |
 | `ARKD_WALLET_ADDR`                  | The arkd wallet address to connect to in the form `host:port`                   | -                              |
-| `ARKD_SIGNER_ADDR`                  | The signer address to connect to in the form `host:port`                        | value of `ARKD_WALLET_ADDR`    |
+| `ARKD_SIGNER_ADDR`                  | The signer address to connect to in the form `host:port` (required)             | -                              |
 | `ARKD_NO_MACAROONS`                 | Disable macaroon authentication                                                 | `false`                        |
 | `ARKD_NO_TLS`                       | Disable TLS                                                                     | `true`                         |
 | `ARKD_UNLOCKER_TYPE`                | Wallet unlocker type (env, file) to enable auto-unlock                          | -                              |
@@ -168,13 +168,28 @@ export ARKD_WALLET_NBXPLORER_URL=http://localhost:32838
 
 ### Configure signer
 
-`arkd-wallet` can be used also as signer.
+`arkd-signer` is a standalone service that holds the operator signing key and signs `arkd`'s protocol transactions. It is configured via the following environment variables:
 
-The configuration can be done either via env vars or via API. To enable `arkd-wallet`'s signer mode use this environment variable:
+| Environment Variable          | Description                                                                       | Default     |
+|-------------------------------|-----------------------------------------------------------------------------------|-------------|
+| `ARKD_SIGNER_SECRET_KEY`      | Hex-encoded operator signing key (required, sensitive)                            | -           |
+| `ARKD_SIGNER_DEPRECATED_KEYS` | Comma-separated old keys still accepted for signing, each as `<hexkey>[:<cutoff_unix_seconds>]` (sensitive) | -           |
+| `ARKD_SIGNER_PORT`            | Port to listen on                                                                 | `6061`      |
+| `ARKD_SIGNER_LOG_LEVEL`       | Logging level (0-6, where 6 is trace)                                             | `4` (info)  |
+
+Configure the signing key (required):
 
 ```sh
 # Make sure to use a random private key, this is just an example.
-export ARKD_WALLET_SIGNER_KEY=19422b10efd05403820ff6a3365422be2fc5f07f34a6d1603f7298328f0f80f6
+export ARKD_SIGNER_SECRET_KEY=19422b10efd05403820ff6a3365422be2fc5f07f34a6d1603f7298328f0f80f6
+```
+
+To rotate the signer key while still accepting coins locked to old keys, set `ARKD_SIGNER_DEPRECATED_KEYS` to a comma-separated list of old keys. Each entry is a hex key, optionally followed by `:` and a cutoff date, which is a Unix timestamp in **seconds** (UTC), after which clients should stop locking new funds to that key. Omit the cutoff to leave it unset:
+
+```sh
+# Format: <hexkey>[:<cutoff_unix_seconds>],<hexkey>[:<cutoff_unix_seconds>]
+# Example with two deprecated keys: the first retires at a cutoff date, the second has no cutoff.
+export ARKD_SIGNER_DEPRECATED_KEYS=a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6:1735689600,f0e1d2c3b4a59687766554433221100ff1e2d3c4b5a69788796a5b4c3d2e1f00
 ```
 
 ### Connect to wallet
@@ -188,15 +203,11 @@ export ARKD_WALLET_ADDR=localhost:6060
 
 ### Connect to signer
 
-By default, `arkd` makes use of the provided `arkd-wallet` also as signer, but you can customize its url either via environment variable or via API.
-
-#### Connect to custom signer
-
-To connect `arkd` to a custom signer use this environment variable:
+`arkd` connects to `arkd-signer` via this environment variable (required):
 
 ```sh
 # Make sure to use the right URL in the form host:port, this is just an example.
-export ARKD_SIGNER_ADDR=localhost:7071
+export ARKD_SIGNER_ADDR=localhost:6061
 ```
 
 ### Setup arkd
@@ -206,12 +217,17 @@ export ARKD_SIGNER_ADDR=localhost:7071
    arkd-wallet
    ```
 
-2. Start arkd:
+2. Start the signer:
+   ```sh
+   arkd-signer
+   ```
+
+3. Start arkd (requires `ARKD_WALLET_ADDR` and `ARKD_SIGNER_ADDR`):
    ```sh
    arkd
    ```
 
-3. Create a new wallet:
+4. Create a new wallet:
    ```sh
    arkd wallet create --password <password>
    ```
@@ -220,14 +236,11 @@ export ARKD_SIGNER_ADDR=localhost:7071
    ```sh
    arkd wallet create --mnemonic "your twelve word mnemonic phrase here" --password <password>
    ```
-4. Only if you didn't configure either the wallet as signer, or a custom signer, you must load the signer before unlocking the wallet, or `arkd` will fail to start:
+
+   You can repoint `arkd` at a different signer URL at runtime if needed:
    ```sh
-   # If you configured a custom signer
-   arkd signer load --signer-url localhost:7071
-   # Or, if you want to configure the wallet as signer with a private key
-   arkd signer load --signer-prvkey 19422b10efd05403820ff6a3365422be2fc5f07f34a6d1603f7298328f0f80f6
+   arkd signer load --signer-url localhost:6061
    ```
-   Remember, if you use this command, you must use it at every restart unless you export the required environment variable(s).
 
 5. Unlock the wallet:
    ```sh
@@ -261,7 +274,8 @@ For a complete list of available commands and options:
 - [`api-spec`](./api-spec/): Ark Protocol Buffer API specification.
 - [`pkg`](./pkg/): collection of reusable packages and services.
   - [`ark-lib`](./pkg/ark-lib): collection of data structures and functions reusable by arkd and sdk.
-  - [`arkd-wallet`](./pkg/arkd-wallet): bitcoin wallet service used as liquidity provider and signer.
+  - [`arkd-wallet`](./pkg/arkd-wallet): bitcoin wallet service used as liquidity provider.
+  - [`arkd-signer`](./pkg/arkd-signer): standalone service that holds the operator key and signs arkd's protocol transactions.
   - [`ark-cli`](./pkg/ark-cli): ark offchain and onchain wallet as command line interface.
   - [`client-lib`](./pkg/client-lib): Go client library to interact with arkd (transport, explorer, batch sessions).
   - [`client-wallet`](./pkg/client-wallet): client-side wallet built on top of `client-lib`.
@@ -295,7 +309,7 @@ To compile the `arkd` binary from source, you can use the following Make command
 
 ### Local Development Setup
 
-1. Install Go (version 1.26 or later)
+1. Install Go (version 1.27 or later)
 2. Install [Nigiri](https://nigiri.vulpem.com/) for local Bitcoin networks
 3. Start Nigiri to setup a regtest Bitcoin environment:
 
@@ -316,25 +330,19 @@ To compile the `arkd` binary from source, you can use the following Make command
    go mod download
    ```
 
-6. Run arkd wallet in dev mode:
+6. Run arkd wallet and signer in dev mode (each in its own tab):
 
    ```sh
-   # run wallet with signer enabled
    make run-wallet
-   # or, run wallet with signer disabled...
-   make run-wallet-nosigner
-   # ... and in another tab run a custom signer
    make run-signer
    ```
 
-   NOTE: This command starts `pg` and `nbxplorer` services defined in `docker-compose.regtest.yml`, make sure to tear them down once you want to delete your dev env with `make docker-stop`
+   NOTE: `make run-wallet` starts the `pg` and `nbxplorer` services defined in `docker-compose.regtest.yml`, make sure to tear them down once you want to delete your dev env with `make docker-stop`
 
 7. Run arkd in dev mode:
 
    ```sh
-   # with sqlite db and inmemory cache
-   make run-light
-   # or with postgres db and redis cache
+   # with Postgres and Redis
    make run
    ```
 
@@ -360,6 +368,8 @@ To compile the `arkd` binary from source, you can use the following Make command
    make docker-stop
    ```
 
+   `make docker-run` brings up the full stack defined in `docker-compose.regtest.yml` (postgres, redis, nbxplorer, `arkd-wallet`, `arkd-signer`, and `arkd`).
+
 ### Protobuf Breaking Change Detection
 
 To ensure API compatibility, breaking changes in protobuf definitions are automatically detected:
@@ -377,7 +387,7 @@ To ensure API compatibility, breaking changes in protobuf definitions are automa
 For detailed information about breaking changes, common issues, and best practices, see [api-spec/BREAKING_CHANGES.md](./api-spec/BREAKING_CHANGES.md).
 
 
-In the `envs/` folder you can find the several dev-mode configurations for `arkd` and `arkd-wallet`.
+In the `envs/` folder you can find the several dev-mode configurations for `arkd`, `arkd-wallet` and `arkd-signer`.
 
 ## Support
 

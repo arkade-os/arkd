@@ -9,7 +9,7 @@ import (
 	"github.com/arkade-os/arkd/internal/core/domain"
 	arklib "github.com/arkade-os/arkd/pkg/ark-lib"
 	"github.com/btcsuite/btcd/btcec/v2"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/wire/v2"
 	log "github.com/sirupsen/logrus"
 
 	arkwalletv1 "github.com/arkade-os/arkd/api-spec/protobuf/gen/arkwallet/v1"
@@ -181,18 +181,10 @@ func (w *walletDaemonClient) UnwatchScripts(ctx context.Context, scripts []strin
 	return nil
 }
 
-func (w *walletDaemonClient) SignMessage(ctx context.Context, message []byte) ([]byte, error) {
-	resp, err := w.client.SignMessage(ctx, &arkwalletv1.SignMessageRequest{Message: message})
-	if err != nil {
-		return nil, err
-	}
-	return resp.GetSignature(), nil
-}
-
 func (w *walletDaemonClient) GetNotificationChannel(
 	ctx context.Context,
-) <-chan map[string][]ports.VtxoWithValue {
-	ch := make(chan map[string][]ports.VtxoWithValue)
+) <-chan ports.TxNotification {
+	ch := make(chan ports.TxNotification)
 	stream, err := w.client.NotificationStream(ctx, &arkwalletv1.NotificationStreamRequest{})
 	if err != nil {
 		close(ch)
@@ -213,21 +205,13 @@ func (w *walletDaemonClient) GetNotificationChannel(
 				log.WithError(err).Warnf("failed to receive notification")
 				return
 			}
-			m := make(map[string][]ports.VtxoWithValue)
-			for _, entry := range resp.Entries {
-				vtxos := make([]ports.VtxoWithValue, 0, len(entry.Vtxos))
-				for _, v := range entry.Vtxos {
-					vtxos = append(vtxos, ports.VtxoWithValue{
-						Outpoint: domain.Outpoint{
-							Txid: v.Txid,
-							VOut: v.Vout,
-						},
-						Value: v.Value,
-					})
-				}
-				m[entry.Script] = vtxos
+			ch <- ports.TxNotification{
+				Txid:              resp.GetTxid(),
+				Inputs:            parseUtxos(resp.GetInputs()),
+				Outputs:           parseUtxos(resp.GetOutputs()),
+				ConfirmedAtTime:   resp.GetConfirmedAtTime(),
+				ConfirmedAtHeight: resp.GetConfirmedAtHeight(),
 			}
-			ch <- m
 		}
 	}()
 	return ch
@@ -502,19 +486,6 @@ func (w *walletDaemonClient) GetDustAmount(ctx context.Context) (uint64, error) 
 	return resp.GetDustAmount(), nil
 }
 
-func (w *walletDaemonClient) VerifyMessageSignature(
-	ctx context.Context, message, signature []byte,
-) (bool, error) {
-	resp, err := w.client.VerifyMessageSignature(
-		ctx,
-		&arkwalletv1.VerifyMessageSignatureRequest{Message: message, Signature: signature},
-	)
-	if err != nil {
-		return false, err
-	}
-	return resp.GetValid(), nil
-}
-
 func (w *walletDaemonClient) GetCurrentBlockTime(
 	ctx context.Context,
 ) (*ports.BlockTimestamp, error) {
@@ -556,11 +527,6 @@ func (w *walletDaemonClient) GetOutpointStatus(
 	return resp.GetSpent(), nil
 }
 
-func (w *walletDaemonClient) LoadSignerKey(ctx context.Context, prvkey string) error {
-	_, err := w.client.LoadSignerKey(ctx, &arkwalletv1.LoadSignerKeyRequest{PrivateKey: prvkey})
-	return err
-}
-
 func (w *walletDaemonClient) RescanUtxos(ctx context.Context, outs []wire.OutPoint) error {
 	outsStr := make([]string, 0, len(outs))
 	for _, out := range outs {
@@ -568,4 +534,28 @@ func (w *walletDaemonClient) RescanUtxos(ctx context.Context, outs []wire.OutPoi
 	}
 	_, err := w.client.RescanUtxos(ctx, &arkwalletv1.RescanUtxosRequest{Outpoints: outsStr})
 	return err
+}
+
+func parseUtxos(list []*arkwalletv1.Utxo) []domain.Utxo {
+	if len(list) <= 0 {
+		return nil
+	}
+
+	utxos := make([]domain.Utxo, 0, len(list))
+	for _, l := range list {
+		pubkey := l.GetScript()
+		// If the script is a tapkey, drop the first 2 bytes
+		if len(pubkey) == 4+64 {
+			pubkey = pubkey[4:]
+		}
+		utxos = append(utxos, domain.Utxo{
+			Outpoint: domain.Outpoint{
+				Txid: l.GetTxid(),
+				VOut: l.GetVout(),
+			},
+			Amount: l.GetValue(),
+			PubKey: pubkey,
+		})
+	}
+	return utxos
 }

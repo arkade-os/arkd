@@ -147,18 +147,6 @@ service WalletService {
       get: "/v1/wallet/tx"
     };
   }
-  rpc SignMessage(SignMessageRequest) returns (SignMessageResponse) {
-    option (meshapi.gateway.http) = {
-      post: "/v1/wallet/sign-message"
-      body: "*"
-    };
-  }
-  rpc VerifyMessageSignature(VerifyMessageSignatureRequest) returns (VerifyMessageSignatureResponse) {
-    option (meshapi.gateway.http) = {
-      post: "/v1/wallet/verify-message-signature"
-      body: "*"
-    };
-  }
   rpc GetCurrentBlockTime(GetCurrentBlockTimeRequest) returns (GetCurrentBlockTimeResponse) {
     option (meshapi.gateway.http) = {
       get: "/v1/wallet/block-time"
@@ -185,12 +173,6 @@ service WalletService {
   rpc NotificationStream(NotificationStreamRequest) returns (stream NotificationStreamResponse) {
     option (meshapi.gateway.http) = {
       get: "/v1/wallet/notifications"
-    };
-  }
-  rpc LoadSignerKey(LoadSignerKeyRequest) returns (LoadSignerKeyResponse) {
-    option (meshapi.gateway.http) = {
-      post: "/v1/wallet/signer-key"
-      body: "*"
     };
   }
   rpc RescanUtxos(RescanUtxosRequest) returns (RescanUtxosResponse) {
@@ -225,18 +207,23 @@ message GetOutpointStatusResponse {
 message NotificationStreamRequest {
 }
 message NotificationStreamResponse {
-  repeated VtoxsPerScript entries = 1;
+  // The id of the tx that has utxos with watched scripts either as inputs or outputs.
+  string txid = 1;
+  // Watched utxos used as inputs of the tx. 
+  repeated Utxo inputs = 2;
+  // Watched utxos used as outputs of the tx.
+  repeated Utxo outputs = 3;
+  // The time when the tx got confirmed.
+  int64 confirmed_at_time = 4;
+  // The block in which the tx got confirmed.
+  uint64 confirmed_at_height = 5;
 }
 
-message VtoxsPerScript {
-  string script = 1; // hex-encoded script
-  repeated VtxoWithKey vtxos = 2;
-}
-
-message VtxoWithKey {
+message Utxo {
   string txid = 1;
   uint32 vout = 2;
   uint64 value = 3;
+  string script = 4;
 }
 
 message GenSeedRequest {}
@@ -395,21 +382,6 @@ message GetTransactionResponse {
   string tx_hex = 1;
 }
 
-message SignMessageRequest {
-  bytes message = 1;
-}
-message SignMessageResponse {
-  bytes signature = 1;
-}
-
-message VerifyMessageSignatureRequest {
-  bytes message = 1;
-  bytes signature = 2;
-}
-message VerifyMessageSignatureResponse {
-  bool valid = 1;
-}
-
 message GetCurrentBlockTimeRequest {}
 message GetCurrentBlockTimeResponse {
   BlockTimestamp timestamp = 1;
@@ -430,11 +402,6 @@ message WithdrawRequest {
 message WithdrawResponse {
   string txid = 1;
 }
-
-message LoadSignerKeyRequest {
-  string private_key = 1;
-}
-message LoadSignerKeyResponse {}
 
 message TxInput {
   string txid = 1;

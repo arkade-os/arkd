@@ -35,15 +35,15 @@ import (
 	"github.com/arkade-os/arkd/pkg/client-wallet/types"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/btcutil/psbt"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/txscript"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/psbt/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	_ "github.com/lib/pq"
 	"github.com/redis/go-redis/v9"
 	log "github.com/sirupsen/logrus"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -76,6 +76,8 @@ func TestMain(m *testing.M) {
 }
 
 func TestBatchSession(t *testing.T) {
+	require.NoError(t, generateBlocks(1))
+
 	// In this test Alice and Bob onboard their funds in the same commitment tx and then
 	// refresh their vtxos together in another commitment tx
 	t.Run("refresh vtxos", func(t *testing.T) {
@@ -314,9 +316,90 @@ func TestBatchSession(t *testing.T) {
 			require.Zero(t, batch.boardingSurplus(aliceBoardingAmount))
 		})
 	})
+
+	// In this test Alice attempts to join a batch with a boarding utxo that is really close to
+	// expiration of the exit path locktime. In this case the server rejects the request at
+	// RegisterIntent saying the CSV locking the utxo is too close to expiration
+	t.Run("reject boarding utxo with csv too close to expiry", func(t *testing.T) {
+		ctx := t.Context()
+
+		alice := setupClientWallet(t)
+
+		_, _, boardingAddr, err := alice.Receive(ctx)
+		require.NoError(t, err)
+
+		vtxoScript, err := boardingAddr.RawScript()
+		require.NoError(t, err)
+		exitDelay, err := vtxoScript.SmallestExitDelay()
+		require.NoError(t, err)
+		require.Equal(
+			t, arklib.LocktimeTypeBlock, exitDelay.Type,
+			"this test drives the exit path by mining blocks, it needs block-typed delays",
+		)
+
+		faucetOnchainAndWait(t, boardingAddr.Address, 0.00021)
+
+		boardingUtxos, err := testExplorer.GetUtxos([]string{boardingAddr.Address})
+		require.NoError(t, err)
+		require.Len(t, boardingUtxos, 1)
+
+		// The exit path can be used from block fundingHeight+exitDelay on. The server refuses
+		// the boarding utxo only once the next block satisfies the CSV, so bring the chain to
+		// one block short of that: the utxo is still accepted, and a single empty block later
+		// opens the exit path.
+		fundingHeight, err := getBlockHeight()
+		require.NoError(t, err)
+
+		tip, err := getBlockHeight()
+		require.NoError(t, err)
+		lastAllowedTip := fundingHeight + exitDelay.Value - 2
+		require.LessOrEqual(t, tip, lastAllowedTip)
+		if toMine := lastAllowedTip - tip; toMine > 0 {
+			require.NoError(t, generateBlocks(int(toMine)))
+		}
+
+		res, err := settleBounded(ctx, alice)
+		require.Nil(t, res)
+		require.Error(t, err)
+		require.ErrorContains(t, err, "expires too soon")
+	})
+
+	t.Run("forfeit txs spending the same connector are rejected at submission", func(t *testing.T) {
+		ctx := t.Context()
+		bob := setupClientWallet(t)
+		_, addr, _, err := bob.Receive(ctx)
+		require.NoError(t, err)
+
+		faucetOffchain(t, bob, 0.00021)
+		faucetOffchain(t, bob, 0.00021)
+		vtxos, _, err := bob.ListVtxos(ctx)
+		require.NoError(t, err)
+		require.Len(t, vtxos, 2)
+		cfg, err := bob.GetConfigData(ctx)
+		require.NoError(t, err)
+
+		client := &forfeitConnectorCollisionClient{
+			Client: bob.Client(),
+			signTx: bob.SignTransaction,
+		}
+		_, batchErr := batchSettleBounded(ctx, batchsession.SettleArgs{
+			Client:       client,
+			ServerParams: *cfg,
+			SignTx:       bob.SignTransaction,
+			Vtxos:        vtxos,
+			ReceiverAddr: addr.Address,
+		})
+		require.True(t, client.submitted, "forfeits were never submitted: %v", batchErr)
+
+		require.ErrorContains(t, client.submitErr, "used more than once",
+			"connector reuse must be rejected at submission; batch error: %v", batchErr)
+		require.Equal(t, codes.InvalidArgument, status.Code(client.submitErr))
+	})
 }
 
 func TestUnilateralExit(t *testing.T) {
+	require.NoError(t, generateBlocks(1))
+
 	// In this test Alice owns a leaf VTXO and unrolls it onchain
 	t.Run("leaf vtxo", func(t *testing.T) {
 		alice := setupClientWallet(t)
@@ -430,6 +513,174 @@ func TestUnilateralExit(t *testing.T) {
 		require.NoError(t, err)
 		require.NotEmpty(t, txid)
 	})
+
+	// In this test Alice sends to Bob offchain leaving a fee and Bob tries to unroll
+	// the received VTXO onchain
+	t.Run("preconfirmed vtxo with fee", func(t *testing.T) {
+		ctx := t.Context()
+
+		alice := setupClientWallet(t)
+		aliceClient := alice.Client()
+
+		vtxo := faucetOffchain(t, alice, 0.00005)
+		require.Equal(t, uint64(5000), vtxo.Amount)
+
+		bob := setupClientWallet(t)
+		bobOnchainAddr, bobOffchainAddr, _, err := bob.Receive(ctx)
+		require.NoError(t, err)
+		require.NotEmpty(t, bobOnchainAddr)
+		require.NotEmpty(t, bobOffchainAddr)
+
+		_, offchainAddresses, _, _, err := alice.GetAddresses(ctx)
+		require.NoError(t, err)
+		require.NotEmpty(t, offchainAddresses)
+		offchainAddress := offchainAddresses[0]
+
+		serverParams, err := aliceClient.GetInfo(ctx)
+		require.NoError(t, err)
+
+		vtxoScript, err := offchainAddress.RawScript()
+		require.NoError(t, err)
+		require.NotNil(t, vtxoScript)
+
+		closure, err := offchainAddress.CollaborativeClosure()
+		require.NoError(t, err)
+		require.NotNil(t, closure)
+
+		scriptBytes, err := closure.Script()
+		require.NoError(t, err)
+
+		_, vtxoTapTree, err := vtxoScript.TapTree()
+		require.NoError(t, err)
+
+		merkleProof, err := vtxoTapTree.GetTaprootMerkleProof(
+			txscript.NewBaseTapLeaf(scriptBytes).TapHash(),
+		)
+		require.NoError(t, err)
+
+		ctrlBlock, err := txscript.ParseControlBlock(merkleProof.ControlBlock)
+		require.NoError(t, err)
+
+		tapscript := &waddrmgr.Tapscript{
+			ControlBlock:   ctrlBlock,
+			RevealedScript: merkleProof.Script,
+		}
+
+		checkpointTapscript, err := hex.DecodeString(serverParams.CheckpointTapscript)
+		require.NoError(t, err)
+
+		vtxoHash, err := chainhash.NewHashFromStr(vtxo.Txid)
+		require.NoError(t, err)
+
+		bobAddr, err := arklib.DecodeAddressV0(bobOffchainAddr.Address)
+		require.NoError(t, err)
+		bobPkScript, err := bobAddr.GetPkScript()
+		require.NoError(t, err)
+
+		aliceAddr, err := arklib.DecodeAddressV0(offchainAddress.Address)
+		require.NoError(t, err)
+		alicePkScript, err := aliceAddr.GetPkScript()
+		require.NoError(t, err)
+
+		// Alice pays Bob 4000 sats and keeps 600 as change, the 400 sats left over are the fee and
+		// go to the anchor output.
+		ptx, checkpointsPtxs, err := offchain.BuildTxsWithFee(
+			[]offchain.VtxoInput{
+				{
+					Outpoint: &wire.OutPoint{
+						Hash:  *vtxoHash,
+						Index: vtxo.VOut,
+					},
+					Tapscript:          tapscript,
+					Amount:             int64(vtxo.Amount),
+					RevealedTapscripts: offchainAddress.Tapscripts,
+				},
+			},
+			[]*wire.TxOut{
+				{
+					Value:    4000,
+					PkScript: bobPkScript,
+				},
+				{
+					Value:    800,
+					PkScript: alicePkScript,
+				},
+			},
+			checkpointTapscript,
+		)
+		require.NoError(t, err)
+
+		encodedCheckpoints := make([]string, 0, len(checkpointsPtxs))
+		for _, checkpoint := range checkpointsPtxs {
+			encoded, err := checkpoint.B64Encode()
+			require.NoError(t, err)
+			encodedCheckpoints = append(encodedCheckpoints, encoded)
+		}
+
+		encodedArkTx, err := ptx.B64Encode()
+		require.NoError(t, err)
+		signedArkTx, err := alice.SignTransaction(ctx, encodedArkTx)
+		require.NoError(t, err)
+
+		txid, _, signedCheckpoints, err := aliceClient.SubmitTx(
+			ctx, signedArkTx, encodedCheckpoints,
+		)
+		require.NoError(t, err)
+		require.NotEmpty(t, txid)
+
+		finalCheckpoints := make([]string, 0, len(signedCheckpoints))
+		for _, checkpoint := range signedCheckpoints {
+			finalCheckpoint, err := alice.SignTransaction(ctx, checkpoint)
+			require.NoError(t, err)
+			finalCheckpoints = append(finalCheckpoints, finalCheckpoint)
+		}
+
+		err = aliceClient.FinalizeTx(ctx, txid, finalCheckpoints)
+		require.NoError(t, err)
+
+		waitForBalance(t, bob, indexerWait, "bob's offchain balance to be 4000",
+			func(b *types.Balance) bool { return b.OffchainBalance.Total == 4000 })
+		waitForBalance(t, alice, indexerWait, "alice's offchain balance to be 800",
+			func(b *types.Balance) bool { return b.OffchainBalance.Total == 800 })
+
+		// Fund Bob's onchain wallet to cover network fees for the unroll
+		faucetOnchainAndWait(t, bobOnchainAddr, 0.0001)
+
+		// Unroll the whole chain until the checkpoint tx
+		res, err := bob.Unroll(ctx)
+		require.NoError(t, err)
+		require.NotEmpty(t, res)
+
+		// Generate some blocks to ensure the checkpoint tx is confirmed
+		err = generateBlocks(1)
+		require.NoError(t, err)
+		time.Sleep(5 * time.Second)
+		err = generateBlocks(1)
+		require.NoError(t, err)
+		time.Sleep(5 * time.Second)
+
+		// Finish the unroll and broadcast the ark tx.
+		res, err = bob.Unroll(ctx)
+		require.NoError(t, err)
+		require.Len(t, res, 1)
+		require.Equal(t, txid, res[0].ParentTxid)
+
+		err = generateBlocks(1)
+		require.NoError(t, err)
+
+		// Bob now just needs to wait for the unilateral exit delay to spend the unrolled VTXOs
+		bobBalance := waitForUnrolledOnchainFunds(t, bob)
+		require.NotNil(t, bobBalance)
+
+		err = generateBlocks(20)
+		require.NoError(t, err)
+
+		waitForMatureOnchainFunds(t, bob)
+
+		txid, err = bob.CompleteUnroll(ctx)
+		require.NoError(t, err)
+		require.NotEmpty(t, txid)
+	})
 }
 
 // TestUnrolledVtxoRejoinBatch verifies that an unrolled VTXO can rejoin the
@@ -440,6 +691,8 @@ func TestUnilateralExit(t *testing.T) {
 // and accepts it into the batch. After settlement Alice's funds are back
 // offchain.
 func TestUnrolledVtxoRejoinBatch(t *testing.T) {
+	require.NoError(t, generateBlocks(1))
+
 	t.Run("valid", func(t *testing.T) {
 		t.Run("without asset", func(t *testing.T) {
 			ctx := t.Context()
@@ -729,11 +982,16 @@ func TestUnrolledVtxoRejoinBatch(t *testing.T) {
 			}
 			require.NotZero(t, unrolledVtxo.Amount)
 
-			// Wait past the unilateral exit delay (regtest: 20 in
-			// CSV-seconds) so the exit path is open. The server should
-			// then refuse to accept the unrolled VTXO as a boarding input.
-			time.Sleep(25 * time.Second)
-			require.NoError(t, generateBlocks(1))
+			// Mine past the unilateral exit delay, 20 blocks on regtest, so the
+			// exit path is genuinely open. The server should then refuse to
+			// accept the unrolled VTXO as a boarding input.
+			//
+			// This has to be counted in blocks, not slept out. The delay is
+			// block-typed here (ARKD_VTXO_TREE_EXPIRY=40 is under BIP68's 512
+			// threshold), so no amount of wall-clock waiting opens the exit
+			// path.
+			require.NoError(t, generateBlocks(20))
+			time.Sleep(5 * time.Second)
 
 			signingClosure, err := offchainAddr.CollaborativeClosure()
 			require.NoError(t, err)
@@ -758,7 +1016,7 @@ func TestUnrolledVtxoRejoinBatch(t *testing.T) {
 				ReceiverAddr:  offchainAddr.Address,
 			})
 			require.Error(t, err)
-			require.ErrorContains(t, err, "expired")
+			require.ErrorContains(t, err, "expires too soon")
 		})
 
 		// Alice unrolls a regular BTC-only VTXO and then attempts to
@@ -838,6 +1096,8 @@ func TestUnrolledVtxoRejoinBatch(t *testing.T) {
 }
 
 func TestCollaborativeExit(t *testing.T) {
+	require.NoError(t, generateBlocks(1))
+
 	t.Run("valid", func(t *testing.T) {
 		// In this test Alice sends to Bob's onchain address by producing a (VTXO) change
 		t.Run("with change", func(t *testing.T) {
@@ -925,6 +1185,83 @@ func TestCollaborativeExit(t *testing.T) {
 			require.NotNil(t, bobBalance)
 			require.Zero(t, int(bobBalance.OffchainBalance.Total))
 		})
+
+		// In this test Alice sends all to Bob's onchain address in the same batch where Charlie
+		// settles. Alice's intent creates no vtxo, so she has no leaf in the vtxo tree and the
+		// tree must be cosigned by Charlie and the operator only. Alice's client registers a
+		// cosigner key but skips tree signing because she has no offchain output.
+		t.Run("without change alongside a settle", func(t *testing.T) {
+			alice := setupClientWallet(t)
+			bob := setupClientWallet(t)
+			charlie := setupClientWallet(t)
+
+			faucetOffchain(t, alice, 0.00021100) // 21000 + 100 satoshis (amount + fee)
+			faucetOffchain(t, charlie, 0.001)
+
+			bobOnchainAddr, _, _, err := bob.Receive(t.Context())
+			require.NoError(t, err)
+			require.NotEmpty(t, bobOnchainAddr)
+
+			aliceSigner, err := tree.NewVtxoTreeSigner()
+			require.NoError(t, err)
+			charlieSigner, err := tree.NewVtxoTreeSigner()
+			require.NoError(t, err)
+
+			wg := &sync.WaitGroup{}
+			wg.Add(2)
+
+			var aliceRes, charlieRes *batchsession.BatchTxRes
+			var aliceErr, charlieErr error
+			go func() {
+				aliceRes, aliceErr = collaborativeExitBounded(
+					t.Context(), alice, bobOnchainAddr, 21000,
+					batchsession.WithoutTreeSigner(), batchsession.WithExtraSigner(aliceSigner),
+				)
+				wg.Done()
+			}()
+			go func() {
+				charlieRes, charlieErr = settleBounded(
+					t.Context(), charlie,
+					batchsession.WithoutTreeSigner(), batchsession.WithExtraSigner(charlieSigner),
+				)
+				wg.Done()
+			}()
+
+			wg.Wait()
+
+			require.NoError(t, aliceErr)
+			require.NoError(t, charlieErr)
+			require.NotNil(t, aliceRes)
+			require.NotNil(t, charlieRes)
+			require.Equal(t, aliceRes.CommitmentTxid, charlieRes.CommitmentTxid)
+
+			nodes, err := charlie.Indexer().GetFullVtxoTree(
+				t.Context(), clientlib.Outpoint{Txid: charlieRes.CommitmentTxid},
+			)
+			require.NoError(t, err)
+			vtxoTree, err := tree.NewTxTree(nodes)
+			require.NoError(t, err)
+			require.Len(t, vtxoTree.Leaves(), 1)
+
+			err = vtxoTree.Apply(func(g *tree.TxTree) (bool, error) {
+				cosigners, err := txutils.ParseCosignerKeysFromArkPsbt(g.Root, 0)
+				require.NoError(t, err)
+
+				keys := make([]string, 0, len(cosigners))
+				for _, key := range cosigners {
+					keys = append(keys, hex.EncodeToString(key.SerializeCompressed()))
+				}
+				// Charlie and the operator's tree key
+				require.Len(t, keys, 2)
+				require.Contains(t, keys, charlieSigner.GetPublicKey())
+				require.NotContains(t, keys, aliceSigner.GetPublicKey())
+				return true, nil
+			})
+			require.NoError(t, err)
+
+			bobBalance := waitForOnchainSpendable(t, bob, 21000)
+			require.NotNil(t, bobBalance)
+		})
 	})
 
 	t.Run("invalid", func(t *testing.T) {
@@ -953,6 +1290,8 @@ func TestCollaborativeExit(t *testing.T) {
 }
 
 func TestOffchainTx(t *testing.T) {
+	require.NoError(t, generateBlocks(1))
+
 	// In this test Alice sends several times to Bob to create a chain of offchain txs
 	t.Run("chain of txs", func(t *testing.T) {
 		ctx := context.Background()
@@ -1471,11 +1810,6 @@ func TestOffchainTx(t *testing.T) {
 	})
 
 	t.Run("finalize projected tx after cache eviction", func(t *testing.T) {
-		liveStoreType, err := runDockerExec("arkd", "printenv", "ARKD_LIVE_STORE_TYPE")
-		require.NoError(t, err)
-		if strings.TrimSpace(liveStoreType) != "redis" {
-			t.Skip("cache eviction is only externally observable with the redis live store")
-		}
 		redisClient := redis.NewClient(&redis.Options{Addr: "127.0.0.1:6379"})
 		defer redisClient.Close()
 
@@ -1557,6 +1891,270 @@ func TestOffchainTx(t *testing.T) {
 			}
 			return fmt.Errorf("no spendable output for finalized tx %s", txid)
 		})
+	})
+
+	t.Run("retry offchain tx finalization", func(t *testing.T) {
+		// In this test, Alice submits an offchain tx, then submits an invalid checkpoint at
+		// finalization that is rejected. She then submits the right finalization request that must
+		// always succeed.
+		t.Run("retry after rejection because of invalid checkpoint tx", func(t *testing.T) {
+
+			for _, tc := range []struct {
+				name       string
+				checkpoint func(*testing.T, string) string
+				err        string
+			}{
+				{
+					name: "malformed checkpoint",
+					checkpoint: func(*testing.T, string) string {
+						return "not-a-psbt"
+					},
+					err: "malformed checkpoint psbt",
+				},
+				{
+					name: "checkpoint with negative output",
+					checkpoint: func(t *testing.T, checkpoint string) string {
+						ptx, err := psbt.NewFromRawBytes(strings.NewReader(checkpoint), true)
+						require.NoError(t, err)
+						ptx.UnsignedTx.TxOut[0].Value = -1
+						encoded, err := ptx.B64Encode()
+						require.NoError(t, err)
+						return encoded
+					},
+					err: "negative value",
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					ctx := t.Context()
+					alice := setupClientWallet(t)
+					bob := setupClientWallet(t)
+					faucetOffchain(t, alice, 0.00021)
+					vtxos, _, err := alice.ListVtxos(ctx)
+					require.NoError(t, err)
+					require.Len(t, vtxos, 1)
+
+					_, aliceAddr, _, err := alice.Receive(ctx)
+					require.NoError(t, err)
+					_, bobAddr, _, err := bob.Receive(ctx)
+					require.NoError(t, err)
+					serverParams, err := alice.GetConfigData(ctx)
+					require.NoError(t, err)
+					tx, err := offchaintx.BuildAndSignTx(ctx, offchaintx.BuildAndSignTxArgs{
+						BaseArgs: offchaintx.BaseArgs{
+							ServerParams: *serverParams,
+							SignTx:       alice.SignTransaction,
+							Vtxos:        vtxos,
+							ChangeAddr:   aliceAddr.Address,
+						},
+						Receivers: []clientlib.Receiver{{To: bobAddr.Address, Amount: 1000}},
+					})
+					require.NoError(t, err)
+
+					// Leave checkpoint signing until finalization to use the two-step flow.
+					txid, _, checkpoints, err := alice.Client().SubmitTx(ctx, tx.SignedArkTx, tx.CheckpointTxs)
+					require.NoError(t, err)
+					require.Equal(t, tx.Txid, txid)
+					require.Len(t, checkpoints, 1)
+
+					spent := waitForAnySpentVtxo(t, alice)
+					require.Len(t, spent, 1)
+					require.Equal(t, vtxos[0].Outpoint, spent[0].Outpoint)
+
+					err = alice.Client().FinalizeTx(ctx, txid, []string{tc.checkpoint(t, checkpoints[0])})
+					require.ErrorContains(t, err, tc.err)
+					require.Equal(t, codes.InvalidArgument, status.Code(err))
+
+					signed, err := alice.SignTransaction(ctx, checkpoints[0])
+					require.NoError(t, err)
+					err = alice.Client().FinalizeTx(ctx, txid, []string{signed})
+					require.NoError(t, err, "a rejected finalization request must allow a valid retry")
+
+					bobVtxos := waitForSpendableVtxos(t, bob, 1)
+					require.Equal(t, txid, bobVtxos[0].Txid)
+					require.EqualValues(t, 1000, bobVtxos[0].Amount)
+					_, err = sendOffChainBounded(ctx, bob, []clientlib.Receiver{{To: aliceAddr.Address, Amount: 1000}})
+					require.NoError(t, err, "the recipient must be able to spend the retried transfer")
+					waitForEmptyOffchainBalance(t, bob)
+				})
+			}
+		})
+
+		// In this test, Alice submits an offchain tx and waits for it to be projected and evicted
+		// from the cache. Mallory then calls FinalizeTx with the actual checkpoint and a corrupted
+		// signature. Her request must be rejected and Alice must still be able to finalize her tx.
+		t.Run(
+			"retry after checkpoint rejection because of invalid checkpoint tx sigs",
+			func(t *testing.T) {
+				redisClient := redis.NewClient(&redis.Options{Addr: "127.0.0.1:6379"})
+				defer redisClient.Close()
+
+				ctx := t.Context()
+				alice := setupClientWallet(t)
+				mallory := setupClientWallet(t)
+
+				faucetOffchain(t, alice, 0.00021)
+				vtxos, _, err := alice.ListVtxos(ctx)
+				require.NoError(t, err)
+				require.Len(t, vtxos, 1)
+				vtxo := vtxos[0]
+				_, aliceAddr, _, err := alice.Receive(ctx)
+				require.NoError(t, err)
+
+				serverParams, err := alice.GetConfigData(ctx)
+				require.NoError(t, err)
+
+				tx, err := offchaintx.BuildAndSignTx(ctx, offchaintx.BuildAndSignTxArgs{
+					BaseArgs: offchaintx.BaseArgs{
+						ServerParams: *serverParams,
+						SignTx:       alice.SignTransaction,
+						Vtxos:        []clientlib.Vtxo{vtxo},
+						ChangeAddr:   aliceAddr.Address,
+					},
+					Receivers: []clientlib.Receiver{{To: aliceAddr.Address, Amount: 1000}},
+				})
+				require.NoError(t, err)
+
+				txid, _, signedCheckpoints, err := alice.Client().SubmitTx(
+					ctx, tx.SignedArkTx, tx.CheckpointTxs,
+				)
+				require.NoError(t, err)
+				require.Equal(t, tx.Txid, txid)
+
+				waitUntil(t, indexerWait, "the submitted tx input to be projected as spent", func(ctx context.Context) error {
+					_, spentVtxos, err := alice.ListVtxos(ctx)
+					if err != nil {
+						return err
+					}
+					for _, spentVtxo := range spentVtxos {
+						if spentVtxo.Outpoint == vtxo.Outpoint {
+							return nil
+						}
+					}
+					return fmt.Errorf("input %s not projected as spent", vtxo.Outpoint)
+				})
+
+				waitUntil(t, serverWait, "the projected tx cache entry to be removed", func(ctx context.Context) error {
+					exists, err := redisClient.HExists(ctx, "offChainTxStore:txs", txid).Result()
+					if err != nil {
+						return err
+					}
+					if exists {
+						return fmt.Errorf("offchain tx %s still exists in cache", txid)
+					}
+					return nil
+				})
+
+				finalCheckpoints := make([]string, 0, len(signedCheckpoints))
+				for _, checkpoint := range signedCheckpoints {
+					finalCheckpoint, err := alice.SignTransaction(ctx, checkpoint)
+					require.NoError(t, err)
+					finalCheckpoints = append(finalCheckpoints, finalCheckpoint)
+				}
+
+				// Corrupt a signature while preserving the checkpoint's transaction ID.
+				require.Len(t, finalCheckpoints, 1)
+				checkpoint, err := psbt.NewFromRawBytes(strings.NewReader(finalCheckpoints[0]), true)
+				require.NoError(t, err)
+				require.Len(t, checkpoint.Inputs[0].TaprootScriptSpendSig, 2)
+				checkpoint.Inputs[0].TaprootScriptSpendSig[0].Signature[0] ^= 1
+				invalidCheckpoint, err := checkpoint.B64Encode()
+				require.NoError(t, err)
+
+				err = mallory.Client().FinalizeTx(ctx, txid, []string{invalidCheckpoint})
+				require.ErrorContains(t, err, "invalid signature")
+
+				err = alice.Client().FinalizeTx(ctx, txid, finalCheckpoints)
+				require.NoError(
+					t, err, "a finalization rejected to a third party must not prevent the owner's one",
+				)
+
+				waitUntil(t, indexerWait, "the finalized tx output to be projected", func(ctx context.Context) error {
+					spendableVtxos, _, err := alice.ListVtxos(ctx)
+					if err != nil {
+						return err
+					}
+					for _, spendableVtxo := range spendableVtxos {
+						if spendableVtxo.Txid == txid {
+							return nil
+						}
+					}
+					return fmt.Errorf("no spendable output for finalized tx %s", txid)
+				})
+			})
+	})
+
+	// In this test, Alice submits an offchain tx and then tries to finalize it with many
+	// concurrent finalization requests. Only one must return the successful response while the
+	// others fail because the tx is already finalized.
+	t.Run("concurrent finalization", func(t *testing.T) {
+		ctx := t.Context()
+		alice := setupClientWallet(t)
+		bob := setupClientWallet(t)
+		faucetOffchain(t, alice, 0.00021)
+		vtxos, _, err := alice.ListVtxos(ctx)
+		require.NoError(t, err)
+		require.Len(t, vtxos, 1)
+
+		_, aliceAddr, _, err := alice.Receive(ctx)
+		require.NoError(t, err)
+		_, bobAddr, _, err := bob.Receive(ctx)
+		require.NoError(t, err)
+		serverParams, err := alice.GetConfigData(ctx)
+		require.NoError(t, err)
+		tx, err := offchaintx.BuildAndSignTx(ctx, offchaintx.BuildAndSignTxArgs{
+			BaseArgs: offchaintx.BaseArgs{
+				ServerParams: *serverParams,
+				SignTx:       alice.SignTransaction,
+				Vtxos:        vtxos,
+				ChangeAddr:   aliceAddr.Address,
+			},
+			Receivers: []clientlib.Receiver{{To: bobAddr.Address, Amount: 1000}},
+		})
+		require.NoError(t, err)
+
+		// Submit without client-signed checkpoints to keep finalization pending.
+		aliceClient := alice.Client()
+		txid, _, checkpoints, err := aliceClient.SubmitTx(ctx, tx.SignedArkTx, tx.CheckpointTxs)
+		require.NoError(t, err)
+		require.Equal(t, tx.Txid, txid)
+		require.Len(t, checkpoints, 1)
+		finalCheckpoints := make([]string, len(checkpoints))
+		for i, checkpoint := range checkpoints {
+			finalCheckpoints[i], err = alice.SignTransaction(ctx, checkpoint)
+			require.NoError(t, err)
+		}
+
+		const requests = 100
+		finalizeCtx, cancel := context.WithTimeout(ctx, offchainWait)
+		defer cancel()
+		start := make(chan struct{})
+		results := make([]error, requests)
+		var wg sync.WaitGroup
+		for i := range requests {
+			wg.Go(func() {
+				<-start
+				results[i] = aliceClient.FinalizeTx(finalizeCtx, txid, finalCheckpoints)
+			})
+		}
+		close(start)
+		wg.Wait()
+
+		successes := 0
+		for _, err := range results {
+			if err == nil {
+				successes++
+			}
+		}
+		require.Equal(t, requests, successes, "exactly one finalization must succeed")
+		for i, err := range results {
+			if err != nil {
+				assert.ErrorContains(t, err, "already finalized", "request %d", i)
+			}
+		}
+
+		bobVtxos := waitForSpendableVtxos(t, bob, 1)
+		require.Equal(t, txid, bobVtxos[0].Txid)
+		require.EqualValues(t, 1000, bobVtxos[0].Amount)
 	})
 
 	// In these tests, Alice submits an offchain tx and waits for the inputs to be swept before
@@ -2210,6 +2808,489 @@ func TestOffchainTx(t *testing.T) {
 		require.Empty(t, finalArkTx)
 		require.Empty(t, signedCheckpoints)
 	})
+
+	// In this test, we ensure that if the signed arkade tx contains any tampered input metadata,
+	// the server rejects the request.
+	t.Run("reject request with tampered arkade tx input metadata", func(t *testing.T) {
+		ctx := t.Context()
+		alice := setupClientWallet(t)
+
+		faucetOffchain(t, alice, 0.0002)
+		faucetOffchain(t, alice, 0.0003)
+
+		_, offchainAddr, _, err := alice.Receive(ctx)
+		require.NoError(t, err)
+
+		vtxos, _, err := alice.ListVtxos(ctx)
+		require.NoError(t, err)
+		require.Len(t, vtxos, 2)
+
+		serverParams, err := alice.GetConfigData(ctx)
+		require.NoError(t, err)
+
+		type signFunc = func(ctx context.Context, tx string) (string, error)
+		type tamperFunc = func(ptx *psbt.Packet)
+		tamperThenSign := func(t *testing.T, tamper tamperFunc) signFunc {
+			t.Helper()
+			return func(ctx context.Context, tx string) (string, error) {
+				ptx, err := psbt.NewFromRawBytes(strings.NewReader(tx), true)
+				require.NoError(t, err)
+				require.Len(t, ptx.Inputs, 2)
+				tamper(ptx)
+				tampered, err := ptx.B64Encode()
+				require.NoError(t, err)
+				return alice.SignTransaction(ctx, tampered)
+			}
+		}
+
+		sendTampered := func(t *testing.T, tamper tamperFunc) error {
+			t.Helper()
+			send, err := offchaintx.BuildAndSignTx(ctx, offchaintx.BuildAndSignTxArgs{
+				BaseArgs: offchaintx.BaseArgs{
+					ServerParams: *serverParams,
+					SignTx:       tamperThenSign(t, tamper),
+					Vtxos:        vtxos,
+					ChangeAddr:   offchainAddr.Address,
+				},
+				Receivers: []clientlib.Receiver{{To: offchainAddr.Address, Amount: 40000}},
+			})
+			require.NoError(t, err)
+
+			_, _, _, err = alice.Client().SubmitTx(ctx, send.SignedArkTx, send.CheckpointTxs)
+			return err
+		}
+
+		t.Run("tamper prevout value", func(t *testing.T) {
+			err := sendTampered(t, func(ptx *psbt.Packet) {
+				ptx.Inputs[0].WitnessUtxo.Value += ptx.Inputs[1].WitnessUtxo.Value
+				ptx.Inputs[1].WitnessUtxo.Value = 0
+			})
+			require.ErrorContains(t, err, "prevout mismatch")
+		})
+
+		t.Run("tamper prevout pkscript", func(t *testing.T) {
+			for idx := range vtxos {
+				err := sendTampered(t, func(ptx *psbt.Packet) {
+					ptx.Inputs[idx].WitnessUtxo.PkScript = []byte{txscript.OP_TRUE}
+				})
+				require.ErrorContains(t, err, "prevout mismatch")
+			}
+		})
+
+		t.Run("tamper tapleaf script", func(t *testing.T) {
+			for idx := range vtxos {
+				err := sendTampered(t, func(ptx *psbt.Packet) {
+					leaf := ptx.Inputs[idx].TaprootLeafScript[0]
+					closure, err := script.DecodeClosure(leaf.Script)
+					require.NoError(t, err)
+					multisig, ok := closure.(*script.MultisigClosure)
+					require.True(t, ok)
+					slices.Reverse(multisig.PubKeys)
+					leaf.Script, err = multisig.Script()
+					require.NoError(t, err)
+				})
+				require.ErrorContains(t, err, "tapscript leaf script mismatch")
+			}
+		})
+
+		t.Run("tamper tapleaf control block", func(t *testing.T) {
+			for idx := range vtxos {
+				err := sendTampered(t, func(ptx *psbt.Packet) {
+					ptx.Inputs[idx].TaprootLeafScript[0].ControlBlock[0] ^= 1
+				})
+				require.ErrorContains(t, err, "tapscript control block mismatch")
+			}
+		})
+
+		t.Run("tamper tapleaf version", func(t *testing.T) {
+			for idx := range vtxos {
+				err := sendTampered(t, func(ptx *psbt.Packet) {
+					ptx.Inputs[idx].TaprootLeafScript[0].LeafVersion = txscript.TapscriptLeafVersion(0xFF)
+				})
+				require.ErrorContains(t, err, "tapscript leaf version mismatch")
+			}
+		})
+	})
+
+	// In this test, we ensure that for both the 2-step and 1 shot cases, the server finalizes the
+	// offchain tx if checkpoints are correctly signed but contain tampered metadata that should
+	// just be ignored.
+	t.Run("finalize offchain tx with tampered checkpoint tx", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			oneShot    bool
+			keyPathSig bool
+			sighash    txscript.SigHashType
+		}{
+			{name: "two step with tampered key path signature", keyPathSig: true},
+			{name: "one shot with tampered key path signature", oneShot: true, keyPathSig: true},
+			{name: "two step with tampered sighash", sighash: txscript.SigHashAll},
+			{name: "one shot with tampered sighash", oneShot: true, sighash: txscript.SigHashAll},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx := t.Context()
+				alice := setupClientWallet(t)
+				bob := setupClientWallet(t)
+				faucetOffchain(t, alice, 0.00021)
+				vtxos, _, err := alice.ListVtxos(ctx)
+				require.NoError(t, err)
+				require.Len(t, vtxos, 1)
+
+				_, aliceAddr, _, err := alice.Receive(ctx)
+				require.NoError(t, err)
+				_, bobAddr, _, err := bob.Receive(ctx)
+				require.NoError(t, err)
+				serverParams, err := alice.GetConfigData(ctx)
+				require.NoError(t, err)
+				tx, err := offchaintx.BuildAndSignTx(ctx, offchaintx.BuildAndSignTxArgs{
+					BaseArgs: offchaintx.BaseArgs{
+						ServerParams: *serverParams,
+						SignTx:       alice.SignTransaction,
+						Vtxos:        vtxos,
+						ChangeAddr:   aliceAddr.Address,
+					},
+					Receivers: []clientlib.Receiver{{To: bobAddr.Address, Amount: 1000}},
+				})
+				require.NoError(t, err)
+				require.Len(t, tx.CheckpointTxs, 1)
+
+				checkpoint := tx.CheckpointTxs[0]
+				if tc.oneShot {
+					checkpoint, err = alice.SignTransaction(ctx, checkpoint)
+					require.NoError(t, err)
+				}
+				ptx, err := psbt.NewFromRawBytes(strings.NewReader(checkpoint), true)
+				require.NoError(t, err)
+				// Mutate metadata after any client signing, preserving its DEFAULT
+				// signature and the txid. Keep the key-path and ALL cases separate so
+				// each metadata regression has only one cause.
+				ptx.Inputs[0].SighashType = tc.sighash
+				if tc.keyPathSig {
+					ptx.Inputs[0].TaprootKeySpendSig = make([]byte, 64)
+				}
+				checkpoint, err = ptx.B64Encode()
+				require.NoError(t, err)
+
+				txid, _, checkpoints, err := alice.Client().SubmitTx(
+					ctx, tx.SignedArkTx, []string{checkpoint},
+				)
+				require.NoError(t, err)
+				require.Equal(t, tx.Txid, txid)
+				require.Len(t, checkpoints, 1)
+				returned, err := psbt.NewFromRawBytes(strings.NewReader(checkpoints[0]), true)
+				require.NoError(t, err)
+				require.Equal(t, ptx.UnsignedTx.TxID(), returned.UnsignedTx.TxID())
+				input := returned.Inputs[0]
+				assert.Equal(
+					t, txscript.SigHashDefault, input.SighashType,
+					"checkpoint signing must use the rebuilt input's sighash type",
+				)
+				assert.Empty(
+					t, input.TaprootKeySpendSig,
+					"unrelated client metadata must not survive checkpoint rebuilding",
+				)
+
+				signerIndex := slices.IndexFunc(
+					input.TaprootScriptSpendSig, func(sig *psbt.TaprootScriptSpendSig,
+					) bool {
+						return bytes.Equal(
+							sig.XOnlyPubKey, schnorr.SerializePubKey(serverParams.SignerPubKey),
+						)
+					})
+				require.NotEqual(
+					t, -1, signerIndex, "checkpoint must contain the server's signature",
+				)
+				assert.Equal(
+					t, txscript.SigHashDefault, input.TaprootScriptSpendSig[signerIndex].SigHash,
+					"the server must sign with DEFAULT, not merely reset PSBT metadata afterwards",
+				)
+
+				if !tc.oneShot {
+					signed, err := alice.SignTransaction(ctx, checkpoints[0])
+					require.NoError(t, err)
+					require.NoError(t, alice.Client().FinalizeTx(ctx, txid, []string{signed}))
+				}
+				bobVtxos := waitForSpendableVtxos(t, bob, 1)
+				require.Equal(t, txid, bobVtxos[0].Txid)
+				require.EqualValues(t, 1000, bobVtxos[0].Amount)
+			})
+		}
+	})
+
+	// In this test Alice sends to Bob offchain leaving a fee and Bob tries to unroll
+	// the received VTXO onchain
+	t.Run("with fees", func(t *testing.T) {
+		ctx := t.Context()
+
+		alice := setupClientWallet(t)
+		aliceClient := alice.Client()
+
+		vtxo := faucetOffchain(t, alice, 0.00005)
+		require.Equal(t, uint64(5000), vtxo.Amount)
+
+		bob := setupClientWallet(t)
+		bobOnchainAddr, bobOffchainAddr, _, err := bob.Receive(ctx)
+		require.NoError(t, err)
+		require.NotEmpty(t, bobOnchainAddr)
+		require.NotEmpty(t, bobOffchainAddr)
+
+		_, offchainAddresses, _, _, err := alice.GetAddresses(ctx)
+		require.NoError(t, err)
+		require.NotEmpty(t, offchainAddresses)
+		offchainAddress := offchainAddresses[0]
+
+		serverParams, err := aliceClient.GetInfo(ctx)
+		require.NoError(t, err)
+
+		vtxoScript, err := offchainAddress.RawScript()
+		require.NoError(t, err)
+		require.NotNil(t, vtxoScript)
+
+		closure, err := offchainAddress.CollaborativeClosure()
+		require.NoError(t, err)
+		require.NotNil(t, closure)
+
+		scriptBytes, err := closure.Script()
+		require.NoError(t, err)
+
+		_, vtxoTapTree, err := vtxoScript.TapTree()
+		require.NoError(t, err)
+
+		merkleProof, err := vtxoTapTree.GetTaprootMerkleProof(
+			txscript.NewBaseTapLeaf(scriptBytes).TapHash(),
+		)
+		require.NoError(t, err)
+
+		ctrlBlock, err := txscript.ParseControlBlock(merkleProof.ControlBlock)
+		require.NoError(t, err)
+
+		tapscript := &waddrmgr.Tapscript{
+			ControlBlock:   ctrlBlock,
+			RevealedScript: merkleProof.Script,
+		}
+
+		checkpointTapscript, err := hex.DecodeString(serverParams.CheckpointTapscript)
+		require.NoError(t, err)
+
+		vtxoHash, err := chainhash.NewHashFromStr(vtxo.Txid)
+		require.NoError(t, err)
+
+		bobAddr, err := arklib.DecodeAddressV0(bobOffchainAddr.Address)
+		require.NoError(t, err)
+		bobPkScript, err := bobAddr.GetPkScript()
+		require.NoError(t, err)
+
+		aliceAddr, err := arklib.DecodeAddressV0(offchainAddress.Address)
+		require.NoError(t, err)
+		alicePkScript, err := aliceAddr.GetPkScript()
+		require.NoError(t, err)
+
+		// Alice has 5000 sats, pays Bob 4000 and keeps 670 as change, the 330 sats left over are
+		// the fee and go to the anchor output.
+		// The tx is rejected because the anchor output amount is above or equal to the dust limit.
+		t.Run("invalid above max anchor output amount", func(t *testing.T) {
+			ptx, checkpointsPtxs, err := offchain.BuildTxsWithFee(
+				[]offchain.VtxoInput{
+					{
+						Outpoint: &wire.OutPoint{
+							Hash:  *vtxoHash,
+							Index: vtxo.VOut,
+						},
+						Tapscript:          tapscript,
+						Amount:             int64(vtxo.Amount),
+						RevealedTapscripts: offchainAddress.Tapscripts,
+					},
+				},
+				[]*wire.TxOut{
+					{
+						Value:    4000,
+						PkScript: bobPkScript,
+					},
+					{
+						Value:    670,
+						PkScript: alicePkScript,
+					},
+				},
+				checkpointTapscript,
+			)
+			require.NoError(t, err)
+
+			encodedCheckpoints := make([]string, 0, len(checkpointsPtxs))
+			for _, checkpoint := range checkpointsPtxs {
+				encoded, err := checkpoint.B64Encode()
+				require.NoError(t, err)
+				encodedCheckpoints = append(encodedCheckpoints, encoded)
+			}
+
+			encodedArkTx, err := ptx.B64Encode()
+			require.NoError(t, err)
+			signedArkTx, err := alice.SignTransaction(ctx, encodedArkTx)
+			require.NoError(t, err)
+
+			txid, finalTx, signedCheckpoints, err := aliceClient.SubmitTx(
+				ctx, signedArkTx, encodedCheckpoints,
+			)
+			require.Error(t, err)
+			require.ErrorContains(t, err, "invalid anchor output amount")
+			require.Empty(t, txid)
+			require.Empty(t, finalTx)
+			require.Empty(t, signedCheckpoints)
+		})
+
+		// Alice pays Bob 4000 sats and keeps 800 as change, the 200 sats left over are the fee and
+		// go to the anchor output.
+		t.Run("valid below max anchor output amount", func(t *testing.T) {
+			ptx, checkpointsPtxs, err := offchain.BuildTxsWithFee(
+				[]offchain.VtxoInput{
+					{
+						Outpoint: &wire.OutPoint{
+							Hash:  *vtxoHash,
+							Index: vtxo.VOut,
+						},
+						Tapscript:          tapscript,
+						Amount:             int64(vtxo.Amount),
+						RevealedTapscripts: offchainAddress.Tapscripts,
+					},
+				},
+				[]*wire.TxOut{
+					{
+						Value:    4000,
+						PkScript: bobPkScript,
+					},
+					{
+						Value:    800,
+						PkScript: alicePkScript,
+					},
+				},
+				checkpointTapscript,
+			)
+			require.NoError(t, err)
+
+			encodedCheckpoints := make([]string, 0, len(checkpointsPtxs))
+			for _, checkpoint := range checkpointsPtxs {
+				encoded, err := checkpoint.B64Encode()
+				require.NoError(t, err)
+				encodedCheckpoints = append(encodedCheckpoints, encoded)
+			}
+
+			encodedArkTx, err := ptx.B64Encode()
+			require.NoError(t, err)
+			signedArkTx, err := alice.SignTransaction(ctx, encodedArkTx)
+			require.NoError(t, err)
+
+			txid, _, signedCheckpoints, err := aliceClient.SubmitTx(
+				ctx, signedArkTx, encodedCheckpoints,
+			)
+			require.NoError(t, err)
+			require.NotEmpty(t, txid)
+
+			finalCheckpoints := make([]string, 0, len(signedCheckpoints))
+			for _, checkpoint := range signedCheckpoints {
+				finalCheckpoint, err := alice.SignTransaction(ctx, checkpoint)
+				require.NoError(t, err)
+				finalCheckpoints = append(finalCheckpoints, finalCheckpoint)
+			}
+
+			err = aliceClient.FinalizeTx(ctx, txid, finalCheckpoints)
+			require.NoError(t, err)
+
+			waitForBalance(t, bob, indexerWait, "bob's offchain balance to be 4000",
+				func(b *types.Balance) bool { return b.OffchainBalance.Total == 4000 })
+			waitForBalance(t, alice, indexerWait, "alice's offchain balance to be 800",
+				func(b *types.Balance) bool { return b.OffchainBalance.Total == 800 })
+		})
+	})
+
+	// In this test, Alice spends her funds by calling only SubmitTx, passing the checkpoint txs
+	// already signed so the server can cosign and finalize all in one shot.
+	t.Run("one shot", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			numInputs int
+			amount    uint64
+		}{
+			{
+				name:      "tx with single input",
+				numInputs: 1,
+				amount:    1_000,
+			},
+			{
+				name:      "tx with three inputs",
+				numInputs: 3,
+				amount:    50_000,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx := t.Context()
+				alice := setupClientWallet(t)
+				bob := setupClientWallet(t)
+
+				// 50,000 sats requires all three 21,000-sat inputs in the multi-input cases.
+				for range tc.numInputs {
+					faucetOffchain(t, alice, 0.00021)
+				}
+				vtxos := waitForSpendableVtxos(t, alice, tc.numInputs)
+
+				_, aliceAddr, _, err := alice.Receive(ctx)
+				require.NoError(t, err)
+				_, bobAddr, _, err := bob.Receive(ctx)
+				require.NoError(t, err)
+				serverParams, err := alice.GetConfigData(ctx)
+				require.NoError(t, err)
+
+				tx, err := offchaintx.BuildAndSignTx(ctx, offchaintx.BuildAndSignTxArgs{
+					BaseArgs: offchaintx.BaseArgs{
+						ServerParams: *serverParams,
+						SignTx:       alice.SignTransaction,
+						Vtxos:        vtxos,
+						ChangeAddr:   aliceAddr.Address,
+					},
+					Receivers: []clientlib.Receiver{{To: bobAddr.Address, Amount: tc.amount}},
+				})
+				require.NoError(t, err)
+				require.Len(t, tx.SelectedCoins, tc.numInputs)
+				require.Len(t, tx.CheckpointTxs, tc.numInputs)
+
+				signedCheckpoints := make([]string, 0, len(tx.CheckpointTxs))
+				for _, checkpoint := range tx.CheckpointTxs {
+					signed, err := alice.SignTransaction(ctx, checkpoint)
+					require.NoError(t, err)
+					signedCheckpoints = append(signedCheckpoints, signed)
+				}
+
+				txid, _, finalCheckpoints, err := alice.Client().SubmitTx(
+					ctx, tx.SignedArkTx, signedCheckpoints,
+				)
+				require.NoError(t, err)
+				require.Equal(t, tx.Txid, txid)
+				require.Len(t, finalCheckpoints, tc.numInputs)
+
+				bobVtxos := waitForSpendableVtxos(t, bob, 1)
+				require.Equal(t, txid, bobVtxos[0].Txid)
+				require.EqualValues(t, tc.amount, bobVtxos[0].Amount)
+
+				outpoints := make([]clientlib.Outpoint, 0, len(vtxos))
+				for _, vtxo := range vtxos {
+					outpoints = append(outpoints, vtxo.Outpoint)
+				}
+				require.EventuallyWithT(t, func(t *assert.CollectT) {
+					resp, err := alice.Indexer().GetVtxos(ctx,
+						clientlib.WithOutpoints(outpoints),
+					)
+					require.NoError(t, err)
+					require.NotNil(t, resp)
+					require.Len(t, resp.Vtxos, tc.numInputs)
+					for _, vtxo := range resp.Vtxos {
+						assert.True(t, vtxo.Spent, "input %v should be spent", vtxo.Outpoint)
+						assert.Equal(
+							t, txid, vtxo.ArkTxid,
+							"input %v spent by wrong transaction", vtxo.Outpoint,
+						)
+					}
+				}, 30*time.Second, 100*time.Millisecond)
+			})
+		}
+	})
 }
 
 // TestDelegateRefresh tests the case where Alice owns a vtxo and delegates Bob to refresh it.
@@ -2218,6 +3299,8 @@ func TestOffchainTx(t *testing.T) {
 // so that Bob can later add the connector to the inputs, sign the tx with SIGHASH_ALL,
 // and complete the refresh by joining a batch.
 func TestDelegateRefresh(t *testing.T) {
+	require.NoError(t, generateBlocks(1))
+
 	ctx := t.Context()
 
 	alice := setupClientWallet(t)
@@ -2332,15 +3415,12 @@ func TestDelegateRefresh(t *testing.T) {
 	vtxoHash, err := chainhash.NewHashFromStr(aliceVtxo.Txid)
 	require.NoError(t, err)
 
-	exitScript, err := delegationVtxoScript.ExitClosures()[0].Script()
+	cooperativeScript, err := delegationVtxoScript.ForfeitClosures()[1].Script()
 	require.NoError(t, err)
 
-	exitScriptMerkleProof, err := vtxoTapTree.GetTaprootMerkleProof(
-		txscript.NewBaseTapLeaf(exitScript).TapHash(),
+	cooperativeScriptMerkleProof, err := vtxoTapTree.GetTaprootMerkleProof(
+		txscript.NewBaseTapLeaf(cooperativeScript).TapHash(),
 	)
-	require.NoError(t, err)
-
-	sequence, err := arklib.BIP68Sequence(exitLocktime)
 	require.NoError(t, err)
 
 	delegatePkScript, err := arkAddress.GetPkScript()
@@ -2360,7 +3440,7 @@ func TestDelegateRefresh(t *testing.T) {
 					Hash:  *vtxoHash,
 					Index: aliceVtxo.VOut,
 				},
-				Sequence: sequence,
+				Sequence: wire.MaxTxInSequenceNum - 1,
 				WitnessUtxo: &wire.TxOut{
 					Value:    int64(aliceVtxo.Amount),
 					PkScript: delegatePkScript,
@@ -2377,8 +3457,8 @@ func TestDelegateRefresh(t *testing.T) {
 	require.NoError(t, err)
 
 	tapLeafScript := &psbt.TaprootTapLeafScript{
-		ControlBlock: exitScriptMerkleProof.ControlBlock,
-		Script:       exitScriptMerkleProof.Script,
+		ControlBlock: cooperativeScriptMerkleProof.ControlBlock,
+		Script:       cooperativeScriptMerkleProof.Script,
 		LeafVersion:  txscript.BaseLeafVersion,
 	}
 
@@ -2407,7 +3487,7 @@ func TestDelegateRefresh(t *testing.T) {
 	require.NoError(t, err)
 
 	// Alice creates a forfeit transaction spending the vtxo with SIGHASH_ALL | ANYONECANPAY
-	forfeitOutputAddr, err := btcutil.DecodeAddress(aliceConfig.ForfeitAddress, nil)
+	forfeitOutputAddr, err := arklib.DecodeBitcoinAddress(aliceConfig.ForfeitAddress, nil)
 	require.NoError(t, err)
 
 	forfeitOutputScript, err := txscript.PayToAddrScript(forfeitOutputAddr)
@@ -2507,6 +3587,8 @@ func TestDelegateRefresh(t *testing.T) {
 // TestSendToCLTVMultisigClosure shows how to send to an ark address that includes a closure locked
 // by an absolute delay (and therefore spendable offchain) and spend from it
 func TestSendToCLTVMultisigClosure(t *testing.T) {
+	require.NoError(t, generateBlocks(1))
+
 	ctx := t.Context()
 
 	alice := setupClientWallet(t)
@@ -2735,6 +3817,18 @@ func TestSendToCLTVMultisigClosure(t *testing.T) {
 // TestSendToConditionMultisigClosure shows how to send an ark address that includes a closure
 // including a custom condition like the revealing of a preimage
 func TestSendToConditionMultisigClosure(t *testing.T) {
+	require.NoError(t, generateBlocks(1))
+
+	t.Run("two step", func(t *testing.T) {
+		testSendToConditionMultisigClosure(t, false)
+	})
+	t.Run("one shot", func(t *testing.T) {
+		testSendToConditionMultisigClosure(t, true)
+	})
+}
+
+func testSendToConditionMultisigClosure(t *testing.T, oneShot bool) {
+	t.Helper()
 	ctx := t.Context()
 
 	alice := setupClientWallet(t)
@@ -2923,32 +4017,31 @@ func TestSendToConditionMultisigClosure(t *testing.T) {
 
 	checkpoints := make([]string, 0, len(checkpointsPtx))
 	for _, ptx := range checkpointsPtx {
+		err = txutils.SetArkPsbtField(ptx, 0, txutils.ConditionWitnessField, wire.TxWitness{preimage[:]})
+		require.NoError(t, err)
 		encoded, err := ptx.B64Encode()
 		require.NoError(t, err)
+		if oneShot {
+			encoded, err = bob.SignTransaction(ctx, encoded)
+			require.NoError(t, err)
+		}
 		checkpoints = append(checkpoints, encoded)
 	}
 
 	// Submit the transaction to the server and finalize
 	bobTxid, _, signedCheckpoints, err := aliceClient.SubmitTx(ctx, signedTx, checkpoints)
 	require.NoError(t, err)
+	if oneShot {
+		vtxos := waitForSpendableVtxos(t, alice, 2)
+		require.True(t, slices.ContainsFunc(vtxos, func(v clientlib.Vtxo) bool {
+			return v.Txid == bobTxid && v.Amount == sendAmount
+		}))
+		return
+	}
 
 	finalCheckpoints := make([]string, 0, len(signedCheckpoints))
 	for _, checkpoint := range signedCheckpoints {
-		ptx, err := psbt.NewFromRawBytes(strings.NewReader(checkpoint), true)
-		require.NoError(t, err)
-
-		err = txutils.SetArkPsbtField(
-			ptx,
-			0,
-			txutils.ConditionWitnessField,
-			wire.TxWitness{preimage[:]},
-		)
-		require.NoError(t, err)
-
-		encoded, err := ptx.B64Encode()
-		require.NoError(t, err)
-
-		finalCheckpoint, err := bob.SignTransaction(ctx, encoded)
+		finalCheckpoint, err := bob.SignTransaction(ctx, checkpoint)
 		require.NoError(t, err)
 		finalCheckpoints = append(finalCheckpoints, finalCheckpoint)
 	}
@@ -2958,6 +4051,8 @@ func TestSendToConditionMultisigClosure(t *testing.T) {
 }
 
 func TestReactToFraud(t *testing.T) {
+	require.NoError(t, generateBlocks(1))
+
 	t.Run("react to unroll of forfeited vtxos", func(t *testing.T) {
 		// In this test Alice refreshes a VTXO and tries to unroll the one just forfeited.
 		// The server should react by broadcasting the forfeit tx and claiming the unrolled VTXO before
@@ -3028,24 +4123,95 @@ func TestReactToFraud(t *testing.T) {
 
 			bumpAndBroadcastTx(t, leafTx, explorer)
 
-			// The vtxo is now unrolled and unspent in the Bitcoin mempool, once
-			// the explorer has tracked down the broadcasted txs.
-			spentStatus := waitForOutspendsIndexed(t, explorer, vtxo.Txid, vtxo.VOut)
-			require.False(t, spentStatus[vtxo.VOut].Spent)
-			require.Empty(t, spentStatus[vtxo.VOut].SpentBy)
-
-			// Include the tx in a block.
+			// The vtxo is now unrolled onchain. The server is notified as soon as the
+			// leaf tx is seen and reacts by broadcasting the forfeit, so give it time to catch up,
+			// then just mine a block to make the forfeit tx confirmed.
+			time.Sleep(5 * time.Second)
 			err = generateBlocks(1)
 			require.NoError(t, err)
 
-			// Ensure the unrolled vtxo is now spent. The server swept it by broadcasting the forfeit tx.
 			waitForOutspend(t, explorer, vtxo.Txid, vtxo.VOut)
 
-			spentStatus, err = explorer.GetTxOutspends(vtxo.Txid)
+			// Ensure the unrolled vtxo is spent onchain by the forfeit tx.
+			spentStatus, err := explorer.GetTxOutspends(vtxo.Txid)
 			require.NoError(t, err)
 			require.NotEmpty(t, spentStatus)
 			require.True(t, spentStatus[vtxo.VOut].Spent)
-			require.NotEmpty(t, spentStatus[vtxo.VOut].SpentBy)
+			require.Equal(t, vtxo.SpentBy, spentStatus[vtxo.VOut].SpentBy)
+		})
+		t.Run("with client-supplied TaprootMerkleRoot", func(t *testing.T) {
+			ctx := t.Context()
+			client := setupClientWallet(t)
+
+			_, arkAddr, boardingAddress, err := client.Receive(ctx)
+			require.NoError(t, err)
+			faucetOnchainAndWait(t, boardingAddress.Address, 0.00021)
+
+			_, err = settleBounded(ctx, client)
+			require.NoError(t, err)
+			vtxo := waitForSpendableVtxos(t, client, 1)[0]
+			require.False(t, vtxo.Preconfirmed)
+
+			params, err := client.GetConfigData(ctx)
+			require.NoError(t, err)
+			root := txscript.NewBaseTapLeaf([]byte{txscript.OP_TRUE}).TapHash()
+			res, err := batchSettleBounded(ctx, batchsession.SettleArgs{
+				Client:       client.Client(),
+				ServerParams: *params,
+				Vtxos:        []clientlib.Vtxo{vtxo},
+				ReceiverAddr: arkAddr.Address,
+				SignTx: func(ctx context.Context, tx string) (string, error) {
+					signed, err := client.SignTransaction(ctx, tx)
+					if err != nil {
+						return "", err
+					}
+					ptx, err := psbt.NewFromRawBytes(strings.NewReader(signed), true)
+					if err != nil {
+						return "", err
+					}
+					// Forfeits spend the VTXO first and the connector second.
+					// Intent proofs use a synthetic first input and stay unchanged.
+					if len(ptx.Inputs) == 2 &&
+						ptx.UnsignedTx.TxIn[0].PreviousOutPoint.String() == vtxo.Outpoint.String() {
+						// The connector is a BIP86 output. This untrusted root must
+						// not affect the operator's key-path signature.
+						ptx.Inputs[1].TaprootMerkleRoot = root[:]
+					}
+					return ptx.B64Encode()
+				},
+			})
+			require.NoError(t, err)
+			require.NotEmpty(t, res.CommitmentTxid)
+			require.Len(t, res.ForfeitTxs, 1)
+
+			forfeit, err := psbt.NewFromRawBytes(strings.NewReader(res.ForfeitTxs[0]), true)
+			require.NoError(t, err)
+			require.Len(t, forfeit.Inputs, 2)
+			require.Equal(t, root[:], forfeit.Inputs[1].TaprootMerkleRoot)
+			require.NotEmpty(t, forfeit.Inputs[0].TaprootScriptSpendSig)
+
+			// Unroll the forfeited VTXO and confirm it to trigger fraud detection: the server
+			// broadcasts the forfeit once the unroll is mined.
+			branch, err := unroll.NewRedeemBranch(ctx, testExplorer, client.Indexer(), vtxo)
+			require.NoError(t, err)
+			leafTx, err := branch.NextRedeemTx()
+			require.NoError(t, err)
+			require.NotEmpty(t, leafTx)
+			bumpAndBroadcastTx(t, leafTx, testExplorer)
+			require.NoError(t, generateBlocks(1))
+
+			// Wait for the server's connector before mining its confirmation.
+			connector := forfeit.UnsignedTx.TxIn[1].PreviousOutPoint
+			waitForOutspendsIndexed(t, testExplorer, connector.Hash.String(), connector.Index)
+			require.NoError(t, generateBlocks(1))
+
+			waitForOutspend(t, testExplorer, vtxo.Txid, vtxo.VOut)
+			spentStatus, err := testExplorer.GetTxOutspends(vtxo.Txid)
+			require.NoError(t, err)
+			require.Greater(t, len(spentStatus), int(vtxo.VOut))
+			require.True(t, spentStatus[vtxo.VOut].Spent)
+			require.Equal(t, forfeit.UnsignedTx.TxID(), spentStatus[vtxo.VOut].SpentBy,
+				"fraud detection must broadcast the forfeit despite the client-supplied merkle root")
 		})
 		// In this test Alice onboards, settles, then exits all, and finally tries to unroll the
 		// tree of the forfeited VTXO.
@@ -3120,29 +4286,141 @@ func TestReactToFraud(t *testing.T) {
 
 			bumpAndBroadcastTx(t, leafTx, explorer)
 
-			// The vtxo is now unrolled and unspent in the Bitcoin mempool, once
-			// the explorer has tracked down the broadcasted txs.
-			spentStatus := waitForOutspendsIndexed(t, explorer, vtxo.Txid, vtxo.VOut)
-			require.False(t, spentStatus[vtxo.VOut].Spent)
-			require.Empty(t, spentStatus[vtxo.VOut].SpentBy)
-
-			// Include the tx in a block.
+			// The vtxo is now unrolled onchain. The server is notified as soon as the
+			// leaf tx is seen and reacts by broadcasting the forfeit tx, so there is no
+			// reliable window in which to observe the vtxo unspent. Only assert the
+			// outcome: the server sweeps the unrolled vtxo.
 			err = generateBlocks(1)
 			require.NoError(t, err)
 
-			// Ensure the unrolled vtxo is now spent. The server swept it by broadcasting the forfeit tx.
 			waitForOutspend(t, explorer, vtxo.Txid, vtxo.VOut)
 
-			spentStatus, err = explorer.GetTxOutspends(vtxo.Txid)
+			spentStatus, err := explorer.GetTxOutspends(vtxo.Txid)
 			require.NoError(t, err)
 			require.NotEmpty(t, spentStatus)
 			require.True(t, spentStatus[vtxo.VOut].Spent)
 			require.NotEmpty(t, spentStatus[vtxo.VOut].SpentBy)
 		})
+
+		// In this test, Alice unrolls an already forfeited coin and the server responds by
+		// broadcasting the forfeit. While the forfeit is unconfirmed onchain, the next batch must
+		// exclude the coins from selection as they are unusable because they require a
+		// confirmation (the forfeit is TRUC tx).
+		t.Run(
+			"batch after fraud detection excludes unconfirmed funds from coin selection",
+			func(t *testing.T) {
+				ctx := t.Context()
+				t.Cleanup(func() {
+					require.NoError(t, generateBlocks(1))
+				})
+
+				// Then very first part of the test is dedicated to Send a utxo with big amount to
+				// the LP to ensure it and its descendant will be used for the next batches and
+				// to bump the forfeit tx that will be broadcasted later on.
+				adminClient := &http.Client{Timeout: 15 * time.Second}
+				type serverUtxo struct {
+					Value         uint64 `json:"value,string"`
+					Confirmations uint32 `json:"confirmations"`
+				}
+				largestServerUtxos := func() (serverUtxo, serverUtxo, error) {
+					resp, err := get[struct {
+						Utxos []serverUtxo `json:"utxos"`
+					}](adminClient, fmt.Sprintf("%s/v1/admin/wallet/utxos", adminUrl), "utxos")
+					if err != nil {
+						return serverUtxo{}, serverUtxo{}, err
+					}
+					var first, second serverUtxo
+					for _, u := range resp.Utxos {
+						if u.Value > first.Value {
+							first, second = u, first
+						} else if u.Value > second.Value {
+							second = u
+						}
+					}
+					return first, second, nil
+				}
+
+				largest, _, err := largestServerUtxos()
+				require.NoError(t, err)
+				serverAddr, err := get[addressResp](
+					adminClient, fmt.Sprintf("%s/v1/admin/wallet/address", adminUrl), "address",
+				)
+				require.NoError(t, err)
+				faucetOnchain(t, serverAddr.Address, float64(largest.Value)/1e8+1)
+
+				// Send some funds to Alice's boarding address
+				alice := setupClientWallet(t)
+
+				_, _, boardingAddress, err := alice.Receive(ctx)
+				require.NoError(t, err)
+				faucetOnchainAndWait(t, boardingAddress.Address, 0.00021)
+
+				// Settle the boarding funds and take note of the vtxo, this will be the one
+				// unrolled trying to scam the server.
+				boarding, err := settleBounded(ctx, alice)
+				require.NoError(t, err)
+				waitForOutspendsIndexed(t, testExplorer, boarding.CommitmentTxid, 0)
+				vtxo := waitForSpendableVtxos(t, alice, 1)[0]
+				require.False(t, vtxo.Preconfirmed)
+
+				// Renew the coins again so the vtxo above gets spent offchain by a forfeit tx.
+				refresh, err := settleBounded(ctx, alice)
+				require.NoError(t, err)
+				require.NotEmpty(t, refresh.CommitmentTxid)
+				waitForAnySpentVtxo(t, alice)
+
+				// Unroll the forfeited vtxo.
+				branch, err := unroll.NewRedeemBranch(ctx, testExplorer, alice.Indexer(), vtxo)
+				require.NoError(t, err)
+				leafTx, err := branch.NextRedeemTx()
+				require.NoError(t, err)
+				var leaf wire.MsgTx
+				require.NoError(t, leaf.Deserialize(hex.NewDecoder(strings.NewReader(leafTx))))
+				_, err = testExplorer.Broadcast(leafTx, bumpAnchorTx(t, &leaf, testExplorer))
+				require.NoError(t, err)
+
+				// Mine a block to get the unrolled vtxo confirmed.
+				require.NoError(t, generateBlocks(1))
+				// Give time to the server to detect the confirmation and broadcast the connector
+				// branch (TRUC tx as well).
+				time.Sleep(5 * time.Second)
+				// Mine another block to make the server broadcast the forfeit tx.
+				require.NoError(t, generateBlocks(1))
+
+				// Wait until the big-value utxo appear as unconfirmed onchain
+				waitForOutspend(t, testExplorer, vtxo.Txid, vtxo.VOut)
+				waitUntil(
+					t, chainWait, "the unconfirmed fee-bump change to be the largest server coin",
+					func(context.Context) error {
+						first, second, err := largestServerUtxos()
+						if err != nil {
+							return err
+						}
+						if first.Confirmations > 0 || first.Value == second.Value {
+							return fmt.Errorf(
+								"largest server coin has %d sats and %d confirmations, "+
+									"next has %d sats",
+								first.Value, first.Confirmations, second.Value,
+							)
+						}
+						return nil
+					},
+				)
+
+				// Make bob join a batch redeeming a note to ensure the unconfirmed utxo is
+				// excluded from coin selection: since arkd-wallet selects the biggest value utxo
+				// that fits the target amonut, the unconfirmed utxo would be selected causing
+				// the batch to fail as the commitmeent tx would be rejected by the network.
+				faucetOffchain(t, setupClientWallet(t), 0.001)
+
+				// Finally, confirm everything in a block.
+				require.NoError(t, generateBlocks(1))
+			},
+		)
 	})
 
 	// In these tests Alice spends a VTXO and then tries to unroll it onchain.
-	// The server should react by broadcasting the checkpoint amd ark tx preventing Alice to claim
+	// The server should react by broadcasting the checkpoint and ark tx preventing Alice to claim
 	// the unrolled VTXO before her timelock expires
 	t.Run("react to unroll of already spent vtxos", func(t *testing.T) {
 		t.Run("default vtxo script", func(t *testing.T) {
@@ -3231,7 +4509,7 @@ func TestReactToFraud(t *testing.T) {
 				bumpAndBroadcastTx(t, parentTx, explorer)
 			}
 
-			err = generateBlocks(50)
+			err = generateBlocks(51)
 			require.NoError(t, err)
 
 			// Wait for the server to detect and process the fraud
@@ -3240,6 +4518,144 @@ func TestReactToFraud(t *testing.T) {
 					return len(b.OnchainBalance.LockedAmount) == 0
 				})
 		})
+
+		oversizedWitness, err := txutils.ConditionWitnessField.Encode(
+			wire.TxWitness{make([]byte, txscript.MaxScriptElementSize+1)},
+		)
+		require.NoError(t, err)
+
+		for _, tc := range []struct {
+			name       string
+			rawWitness []byte
+		}{
+			{
+				name:       "malformed checkpoint condition witness at finalization",
+				rawWitness: []byte{0xff}, // Truncated witness-count varint.
+			},
+			{
+				name:       "oversized checkpoint condition witness at finalization",
+				rawWitness: oversizedWitness.Value,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx := t.Context()
+				alice := setupClientWallet(t)
+				params, err := alice.GetConfigData(ctx)
+				require.NoError(t, err)
+				onchainAddr, offchainAddr, _, err := alice.Receive(ctx)
+				require.NoError(t, err)
+				key, err := alice.Identity().GetKey(ctx, "")
+				require.NoError(t, err)
+				addr, err := arklib.DecodeAddressV0(offchainAddr.Address)
+				require.NoError(t, err)
+
+				vtxoScript := script.NewDefaultVtxoScript(
+					key.PubKey, addr.Signer, params.UnilateralExitDelay,
+				)
+				vtxoScript.Closures[1] = &script.ConditionMultisigClosure{
+					Condition: []byte{txscript.OP_DROP, txscript.OP_TRUE},
+					MultisigClosure: script.MultisigClosure{
+						PubKeys: []*btcec.PublicKey{key.PubKey, addr.Signer},
+					},
+				}
+				addr.VtxoTapKey, _, err = vtxoScript.TapTree()
+				require.NoError(t, err)
+				receiverAddr, err := addr.EncodeV0()
+				require.NoError(t, err)
+
+				// Fund directly in a batch so one unroll puts the checkpoint input onchain.
+				batchCtx, cancel := context.WithTimeout(ctx, batchWait)
+				defer cancel()
+				_, err = batchsession.RedeemNotes(batchCtx, batchsession.RedeemNotesArgs{
+					Client:       alice.Client(),
+					SignTx:       alice.SignTransaction,
+					ServerParams: *params,
+					Notes:        []string{generateNote(t, 21000)},
+					ReceiverAddr: receiverAddr,
+				})
+				require.NoError(t, err)
+				pkScript, err := script.P2TRScript(addr.VtxoTapKey)
+				require.NoError(t, err)
+				var vtxo clientlib.Vtxo
+				waitUntil(t, indexerWait, "the vtxo to appear", func(ctx context.Context) error {
+					resp, err := alice.Indexer().GetVtxos(ctx,
+						clientlib.WithScripts([]string{hex.EncodeToString(pkScript)}),
+					)
+					if err != nil {
+						return err
+					}
+					if len(resp.Vtxos) != 1 {
+						return fmt.Errorf("expected one vtxo, got %d", len(resp.Vtxos))
+					}
+					vtxo = resp.Vtxos[0]
+					return nil
+				})
+				vtxo.Tapscripts, err = vtxoScript.Encode()
+				require.NoError(t, err)
+				faucetOnchainAndWait(t, onchainAddr, 0.00001)
+
+				tx, err := offchaintx.BuildAndSignTx(ctx, offchaintx.BuildAndSignTxArgs{
+					BaseArgs: offchaintx.BaseArgs{
+						ServerParams: *params,
+						SignTx:       alice.SignTransaction,
+						Vtxos:        []clientlib.Vtxo{vtxo},
+						ChangeAddr:   offchainAddr.Address,
+					},
+					Receivers: []clientlib.Receiver{{To: offchainAddr.Address, Amount: 1000}},
+				})
+				require.NoError(t, err)
+				witness := wire.TxWitness{{1}}
+				arkPtx, err := psbt.NewFromRawBytes(strings.NewReader(tx.SignedArkTx), true)
+				require.NoError(t, err)
+				err = txutils.SetArkPsbtField(arkPtx, 0, txutils.ConditionWitnessField, witness)
+				require.NoError(t, err)
+				tx.SignedArkTx, err = arkPtx.B64Encode()
+				require.NoError(t, err)
+				require.Len(t, tx.CheckpointTxs, 1)
+				ptx, err := psbt.NewFromRawBytes(strings.NewReader(tx.CheckpointTxs[0]), true)
+				require.NoError(t, err)
+				checkpointTxid := ptx.UnsignedTx.TxID()
+
+				field, err := txutils.ConditionWitnessField.Encode(witness)
+				require.NoError(t, err)
+				ptx.Inputs[0].Unknowns = append(ptx.Inputs[0].Unknowns, field)
+				validCheckpoint, err := ptx.B64Encode()
+				require.NoError(t, err)
+
+				txid, _, checkpoints, err := alice.Client().SubmitTx(
+					ctx, tx.SignedArkTx, []string{validCheckpoint},
+				)
+				require.NoError(t, err)
+				require.Len(t, checkpoints, 1)
+				signed, err := alice.SignTransaction(ctx, checkpoints[0])
+				require.NoError(t, err)
+				signedPtx, err := psbt.NewFromRawBytes(strings.NewReader(signed), true)
+				require.NoError(t, err)
+
+				// FinalizeTx must use the stored witness and only take the new signatures.
+				ptx.Inputs[0].TaprootScriptSpendSig = signedPtx.Inputs[0].TaprootScriptSpendSig
+				field.Value = tc.rawWitness
+				tamperedCheckpoint, err := ptx.B64Encode()
+				require.NoError(t, err)
+				err = alice.Client().FinalizeTx(
+					ctx, txid, []string{tamperedCheckpoint},
+				)
+				require.NoError(t, err)
+
+				res, err := alice.Unroll(ctx, wallet.WithVtxos([]clientlib.Vtxo{vtxo}))
+				require.NoError(t, err)
+				require.NotEmpty(t, res)
+				require.NoError(t, generateBlocks(1))
+
+				waitForOutspend(t, testExplorer, vtxo.Txid, vtxo.VOut)
+				spent, err := testExplorer.GetTxOutspends(vtxo.Txid)
+				require.NoError(t, err)
+				require.Greater(t, len(spent), int(vtxo.VOut))
+				require.Equal(t, checkpointTxid, spent[vtxo.VOut].SpentBy,
+					"the server must broadcast the checkpoint")
+				require.NoError(t, generateBlocks(1))
+			})
+		}
 
 		t.Run("cltv vtxo script", func(t *testing.T) {
 			ctx := t.Context()
@@ -3485,8 +4901,8 @@ func TestReactToFraud(t *testing.T) {
 				bumpAndBroadcastTx(t, parentTx, explorer)
 			}
 
-			// give time for the server to detect and process the fraud
-			err = generateBlocks(50)
+			// The server broadcasts the checkpoint once the unroll is mined, then it is mined too.
+			err = generateBlocks(51)
 			require.NoError(t, err)
 
 			// make sure the vtxo of bob is not redeemed
@@ -3512,6 +4928,8 @@ func TestReactToFraud(t *testing.T) {
 }
 
 func TestSweep(t *testing.T) {
+	require.NoError(t, generateBlocks(1))
+
 	// This test ensures the server is capable of sweeping a batch output once
 	// the timelock to claim the liquidity back expires
 	t.Run("batch", func(t *testing.T) {
@@ -3717,8 +5135,15 @@ func TestSweep(t *testing.T) {
 			bumpAndBroadcastTx(t, parentTx, explorer)
 		}
 
-		// give some time for the server to process the unroll and broadcast the checkpoint
-		time.Sleep(5 * time.Second)
+		// The server reacts to the unroll by broadcasting the checkpoint tx, which
+		// spends the unrolled vtxo. Wait for it to show up in the mempool.
+		waitForOutspend(t, explorer, boardedVtxo.Txid, boardedVtxo.VOut)
+
+		// Confirm the checkpoint tx. The sweep is scheduled at its confirmation
+		// height plus the checkpoint exit delay, so this block must land before the
+		// expiry blocks are counted.
+		err = generateBlocks(1)
+		require.NoError(t, err)
 
 		// generate 10 blocks to expire the checkpoint output
 		err = generateBlocks(10)
@@ -3773,6 +5198,172 @@ func TestSweep(t *testing.T) {
 		require.True(t, secondOffchainTxVtxo.Swept)
 		require.False(t, secondOffchainTxVtxo.Unrolled)
 		require.False(t, secondOffchainTxVtxo.Spent)
+	})
+
+	// In this test alice sends to bob some funds that are locked by a script with a CLTV expiring
+	// after the expiration of the funds. The test ensures bob can recover the funds only after the
+	// locktime expired even if the funds are swept, ensuring CLTVs are always honored.
+	t.Run("CLTV-locked funds can be recovered after locktime", func(t *testing.T) {
+		ctx := t.Context()
+
+		alice := setupClientWallet(t)
+
+		bob := setupClientWallet(t)
+		keyRef, err := bob.Identity().GetKey(ctx, "")
+		require.NoError(t, err)
+		bobPubkey := keyRef.PubKey
+
+		_, offchainAddr, _, err := alice.Receive(ctx)
+		require.NoError(t, err)
+		aliceAddr, err := arklib.DecodeAddressV0(offchainAddr.Address)
+		require.NoError(t, err)
+
+		// Send funds to Alice
+		faucetOffchain(t, alice, 0.00021)
+
+		currentHeight, err := getBlockHeight()
+		require.NoError(t, err)
+
+		// Bob's only path is a collaborative path locked well after the batch expiry
+		// (40 blocks on regtest).
+		const cltvBlocks = 70
+		const sendAmount = 10000
+
+		vtxoScript := script.TapscriptsVtxoScript{
+			Closures: []script.Closure{
+				&script.CLTVMultisigClosure{
+					Locktime: arklib.AbsoluteLocktime(currentHeight + cltvBlocks),
+					MultisigClosure: script.MultisigClosure{
+						PubKeys: []*btcec.PublicKey{bobPubkey, aliceAddr.Signer},
+					},
+				},
+			},
+		}
+		vtxoTapKey, vtxoTapTree, err := vtxoScript.TapTree()
+		require.NoError(t, err)
+
+		cltvScript, err := vtxoScript.Closures[0].Script()
+		require.NoError(t, err)
+		merkleProof, err := vtxoTapTree.GetTaprootMerkleProof(
+			txscript.NewBaseTapLeaf(cltvScript).TapHash(),
+		)
+		require.NoError(t, err)
+
+		bobAddr := arklib.Address{HRP: "tark", VtxoTapKey: vtxoTapKey, Signer: aliceAddr.Signer}
+		bobAddrStr, err := bobAddr.EncodeV0()
+		require.NoError(t, err)
+		bobPkScript, err := script.P2TRScript(vtxoTapKey)
+		require.NoError(t, err)
+		alicePkScript, err := script.P2TRScript(aliceAddr.VtxoTapKey)
+		require.NoError(t, err)
+
+		// Send funds to Bob.
+		wg := &sync.WaitGroup{}
+		wg.Add(1)
+		var incomingFunds []clientlib.Vtxo
+		var incomingErr error
+		go func() {
+			incomingFunds, incomingErr = notifyIncomingFunds(ctx, alice, bobAddrStr)
+			wg.Done()
+		}()
+		_, err = sendOffChainBounded(
+			ctx, alice, []clientlib.Receiver{{To: bobAddrStr, Amount: sendAmount}},
+		)
+		require.NoError(t, err)
+		wg.Wait()
+		require.NoError(t, incomingErr)
+		require.Len(t, incomingFunds, 1)
+		bobVtxo := incomingFunds[0]
+
+		// Make the batch expire and wait for the server to sweep it.
+		require.NoError(t, generateBlocks(50))
+		waitUntil(t, sweepWait, "bob's vtxo to be swept", func(ctx context.Context) error {
+			res, err := alice.Indexer().GetVtxos(
+				ctx,
+				clientlib.WithScripts([]string{hex.EncodeToString(bobPkScript)}),
+				clientlib.WithRecoverableOnly(),
+			)
+			if err != nil {
+				return err
+			}
+			if res == nil || len(res.Vtxos) == 0 {
+				return fmt.Errorf("no recoverable vtxos returned")
+			}
+			if !res.Vtxos[0].Swept {
+				return fmt.Errorf("vtxo not swept yet")
+			}
+			return nil
+		})
+
+		// Bob tries to recover the swept vtxo through the still-locked CLTV closure.
+		cosignerKey, err := btcec.NewPrivateKey()
+		require.NoError(t, err)
+		vtxoHash, err := chainhash.NewHashFromStr(bobVtxo.Txid)
+		require.NoError(t, err)
+
+		// signIntentProof returns bob's signed proof of the given message, spending his
+		// vtxo through the CLTV closure to alice.
+		signIntentProof := func(message string) string {
+			t.Helper()
+			intentProof, err := intent.New(
+				message,
+				[]intent.Input{{
+					OutPoint:    &wire.OutPoint{Hash: *vtxoHash, Index: bobVtxo.VOut},
+					Sequence:    wire.MaxTxInSequenceNum,
+					WitnessUtxo: &wire.TxOut{Value: int64(bobVtxo.Amount), PkScript: bobPkScript},
+				}},
+				[]*wire.TxOut{{Value: int64(bobVtxo.Amount), PkScript: alicePkScript}},
+			)
+			require.NoError(t, err)
+
+			tapLeafScript := &psbt.TaprootTapLeafScript{
+				ControlBlock: merkleProof.ControlBlock,
+				Script:       merkleProof.Script,
+				LeafVersion:  txscript.BaseLeafVersion,
+			}
+			intentProof.Inputs[0].TaprootLeafScript = []*psbt.TaprootTapLeafScript{tapLeafScript}
+			intentProof.Inputs[1].TaprootLeafScript = []*psbt.TaprootTapLeafScript{tapLeafScript}
+
+			unsignedIntentProof, err := intentProof.B64Encode()
+			require.NoError(t, err)
+			signedIntentProof, err := bob.SignTransaction(ctx, unsignedIntentProof)
+			require.NoError(t, err)
+			return signedIntentProof
+		}
+
+		intentMessage := intent.RegisterMessage{
+			BaseMessage: intent.BaseMessage{Type: intent.IntentMessageTypeRegister},
+			CosignersPublicKeys: []string{
+				hex.EncodeToString(cosignerKey.PubKey().SerializeCompressed()),
+			},
+		}
+		encodedIntentMessage, err := intentMessage.Encode()
+		require.NoError(t, err)
+		encodedIntentProof := signIntentProof(encodedIntentMessage)
+
+		// Ensure request is rejected
+		_, err = bob.Client().RegisterIntent(ctx, encodedIntentProof, encodedIntentMessage)
+		require.ErrorContains(t, err, "CLTV locked")
+
+		// Mine blocks to make the CLTV expire.
+		require.NoError(t, generateBlocks(30))
+
+		// Retry registering the intent, now it should succeed.
+		intentId, err := bob.Client().RegisterIntent(ctx, encodedIntentProof, encodedIntentMessage)
+		require.NoError(t, err)
+		require.NotEmpty(t, intentId)
+
+		// Delete the intent to clean up.
+		deleteIntentMessage := intent.DeleteMessage{
+			BaseMessage: intent.BaseMessage{Type: intent.IntentMessageTypeDelete},
+		}
+		encodedDeleteIntentMessage, err := deleteIntentMessage.Encode()
+		require.NoError(t, err)
+		require.NotEmpty(t, encodedDeleteIntentMessage)
+		encodedDeleteIntentProof := signIntentProof(encodedDeleteIntentMessage)
+
+		err = bob.Client().DeleteIntent(ctx, encodedDeleteIntentProof, encodedDeleteIntentMessage)
+		require.NoError(t, err)
 	})
 
 	t.Run("with arkd restart", func(t *testing.T) {
@@ -3850,20 +5441,25 @@ func TestSweep(t *testing.T) {
 		require.True(t, spent[0].Spent)
 	})
 
-	//  create a batch with 4 VTXOs:
-	//  root
-	//   .
-	//   ├── .
-	//   |   ├── alice
-	//   |   └── bob
-	//   └── .
-	//       ├── charlie
-	//       └── mike
-	// then alice unroll its branch
-	// it creates several batch outputs with different expiration times
-	// test that first the sweeper is sweeping half of the liquidity first
-	// then sweep the remaining liquidity
-	t.Run("unrolled batch", func(t *testing.T) {
+	// In this test, Alice, Bob, Charlie and Mike join the same batch whose vtxo tree is:
+	//    root
+	//    ├── .
+	//    │   ├── Alice
+	//    │   └── Bob
+	//    └── .
+	//        ├── Charlie
+	//        └── Mike
+	// Then, Alice immediately starts the unroll of her branch up to the parent of her and Bob's
+	// leaves with 10 blocks between the first and the second tree txs.
+	// Each confirmation resets the expiry of the underlying subtrees, so the batch ends up split
+	// into 2 subtrees expiring at different times.
+	// With a tree expiry of 40 blocks and the commitment tx confirmed at t:
+	//   - the root tree tx confirms at t+1: Charlie's and Mike's branch expires at t+41;
+	//   - Alice's tree tx confirms at t+12: Alice's and Bob's leaves expire at t+52.
+	// The sweeper must sweep each subtree only once it expires: first Charlie's and Mike's branch,
+	// while Alice's and Bob's vtxos are not swept, then the rest, including Alice's vtxo, since
+	// she never completed her unroll.
+	t.Run("subtrees of a partially unrolled batch", func(t *testing.T) {
 		ctx := t.Context()
 
 		alice := setupClientWallet(t)
@@ -4015,12 +5611,167 @@ func TestSweep(t *testing.T) {
 		}
 	})
 
+	// In this test, Alice and Bob join the same batch and then Alice starts the unroll when the
+	// batch expires. In this situation, the sweeper must sweep only Bob's branch and, at the end
+	// of the process, Alice's vtxo must be reported as unrolled, while Bob's must be reported as
+	// swept.
+	t.Run("batch expiring while an unroll is in mempool", func(t *testing.T) {
+		ctx := t.Context()
+
+		alice := setupClientWallet(t)
+		bob := setupClientWallet(t)
+
+		_, aliceOffchainAddr, aliceBoardingAddr, err := alice.Receive(ctx)
+		require.NoError(t, err)
+		_, bobOffchainAddr, bobBoardingAddr, err := bob.Receive(ctx)
+		require.NoError(t, err)
+
+		faucetOnchainAndWait(t, aliceBoardingAddr.Address, 0.00021)
+		faucetOnchainAndWait(t, bobBoardingAddr.Address, 0.00021)
+
+		// Alice and Bob join the same batch.
+		wg := &sync.WaitGroup{}
+		wg.Add(4)
+		var aliceVtxos, bobVtxos []clientlib.Vtxo
+		var aliceIncomingErr, bobIncomingErr, aliceSettleErr, bobSettleErr error
+		go func() {
+			defer wg.Done()
+			aliceVtxos, aliceIncomingErr = notifyIncomingFunds(
+				ctx, alice, aliceOffchainAddr.Address,
+			)
+		}()
+		go func() {
+			defer wg.Done()
+			bobVtxos, bobIncomingErr = notifyIncomingFunds(ctx, bob, bobOffchainAddr.Address)
+		}()
+		go func() {
+			defer wg.Done()
+			_, aliceSettleErr = settleBounded(ctx, alice)
+		}()
+		go func() {
+			defer wg.Done()
+			_, bobSettleErr = settleBounded(ctx, bob)
+		}()
+		wg.Wait()
+		require.NoError(t, aliceIncomingErr)
+		require.NoError(t, bobIncomingErr)
+		require.NoError(t, aliceSettleErr)
+		require.NoError(t, bobSettleErr)
+		require.Len(t, aliceVtxos, 1)
+		require.Len(t, bobVtxos, 1)
+		aliceVtxo, bobVtxo := aliceVtxos[0], bobVtxos[0]
+		commitmentTxid := aliceVtxo.CommitmentTxids[0]
+
+		// Confirm the commitment tx: the batch expires a fixed number of blocks after it.
+		require.NoError(t, generateBlocks(1))
+		waitForTxConfirmed(t, commitmentTxid)
+
+		// To mock the unroll at batch expiry, Alice unrolls immediately and the tx is left in
+		// mempool by  mining empty blocks 'till the expiration is reached.
+
+		// Alice broadcasts the root of the vtxo tree tx.
+		branch, err := unroll.NewRedeemBranch(ctx, testExplorer, alice.Indexer(), aliceVtxo)
+		require.NoError(t, err)
+		rootTx, err := branch.NextRedeemTx()
+		require.NoError(t, err)
+		var root wire.MsgTx
+		require.NoError(t, root.Deserialize(hex.NewDecoder(strings.NewReader(rootTx))))
+		_, err = testExplorer.Broadcast(rootTx, bumpAnchorTx(t, &root, testExplorer))
+		require.NoError(t, err)
+		// Whatever the outcome, don't leave the root tree tx and its child in the mempool.
+		t.Cleanup(func() {
+			require.NoError(t, generateBlocks(1))
+		})
+
+		// Mine empty blocks and make the batch expire while the root tree tx stays in mempool.
+		require.NoError(t, generateEmptyBlocks(45))
+		outpoints := []clientlib.Outpoint{aliceVtxo.Outpoint, bobVtxo.Outpoint}
+		// Give time to the sweeper to catch up and ensure no vtxos are marked as swept while no
+		// txs are confirmed.
+		require.Never(
+			t, func() bool {
+				resp, err := alice.Indexer().GetVtxos(ctx, clientlib.WithOutpoints(outpoints))
+				if err != nil || resp == nil {
+					return false
+				}
+				for _, vtxo := range resp.Vtxos {
+					if vtxo.Swept {
+						return true
+					}
+				}
+				return false
+			}, 30*time.Second, time.Second,
+			"vtxos marked as swept while the batch output is spent by the unroll in the mempool",
+		)
+
+		// Confirm the root tree tx, then Alice completes her unroll with her leaf tx.
+		require.NoError(t, generateBlocks(1))
+		waitForTxConfirmed(t, root.TxHash().String())
+
+		// Alice completes the unroll by broadcasting her leaf tx.
+		aliceLeafTx, err := branch.NextRedeemTx()
+		require.NoError(t, err)
+		bumpAndBroadcastTx(t, aliceLeafTx, testExplorer)
+
+		// Wait until Alice's vtxo is marked as unrolled.
+		waitUntil(
+			t, indexerWait, "alice's vtxo to be reported unrolled",
+			func(ctx context.Context) error {
+				resp, err := alice.Indexer().GetVtxos(
+					ctx, clientlib.WithOutpoints([]clientlib.Outpoint{aliceVtxo.Outpoint}),
+				)
+				if err != nil {
+					return err
+				}
+				if len(resp.Vtxos) != 1 || !resp.Vtxos[0].Unrolled {
+					return fmt.Errorf("vtxo %s not reported unrolled yet", aliceVtxo.Outpoint)
+				}
+				return nil
+			},
+		)
+
+		// Mine other blocks to make Bob's branch sweepable.
+		require.NoError(t, generateBlocks(45))
+		// Wait until Bob's vtxo is marked as swept, means the sweep tx is in mempool.
+		waitUntil(t, serverWait, "bob's vtxo to be swept", func(ctx context.Context) error {
+			resp, err := bob.Indexer().GetVtxos(
+				ctx, clientlib.WithOutpoints([]clientlib.Outpoint{bobVtxo.Outpoint}),
+			)
+			if err != nil {
+				return err
+			}
+			if len(resp.Vtxos) != 1 || !resp.Vtxos[0].Swept {
+				return fmt.Errorf("vtxo %s not swept yet", bobVtxo.Outpoint)
+			}
+			return nil
+		})
+		// Mine a block to confirm the sweep tx.
+		require.NoError(t, generateBlocks(1))
+
+		// Ensure Alice's unrolled vtxo is not marked as swept.
+		resp, err := alice.Indexer().GetVtxos(
+			ctx, clientlib.WithOutpoints([]clientlib.Outpoint{aliceVtxo.Outpoint}),
+		)
+		require.NoError(t, err)
+		require.Len(t, resp.Vtxos, 1)
+		require.True(t, resp.Vtxos[0].Unrolled)
+		require.False(t, resp.Vtxos[0].Swept, "alice's unrolled vtxo must not be swept")
+	})
+
 	// This test creates an "uneconomical batch", ie. one with an amount too small that makes
 	// arkd not capable of sweeping it automatically. For such batches, it's required to call the
 	// admin api so that they are swept along with other sweepable funds (connectors used for
 	// batches that have been already swept)
 	t.Run("force by admin", func(t *testing.T) {
 		ctx := t.Context()
+
+		// Bob here is just "helping" so that once Alice's batch expires and fails to be swept
+		// automatically, there' another batch that expired as well with connectors that can be
+		// included in the manual sweep.
+		bob := setupClientWallet(t)
+		faucetOffchain(t, bob, 0.00021)
+		_, err := settleBounded(ctx, bob)
+		require.NoError(t, err)
 
 		alice := setupClientWallet(t)
 
@@ -4049,9 +5800,15 @@ func TestSweep(t *testing.T) {
 		require.Len(t, incomingFunds, 1)
 		vtxo := incomingFunds[0]
 
-		// Generate 50 blocks to expire the batch output
+		// Generate 50 blocks to expire the batch output (both alice's dust batch and
+		// the helper round's batch above).
 		err = generateBlocks(50)
 		require.NoError(t, err)
+
+		// Wait until the helper (non-dust) batch is swept automatically. This
+		// marks that round swept while leaving its connector unspent, so the admin
+		// sweep below has a connector to spend for the fee.
+		waitForSweptVtxos(t, bob)
 
 		// Give the server time to attempt the sweep and fail on the dust amount.
 		// This wait stays fixed: the assertion below is that nothing happened,
@@ -4102,6 +5859,8 @@ func TestSweep(t *testing.T) {
 // SubmitTx spending the same vtxo at the same time. The server must reject
 // exactly one of them: accepting both spends the vtxo twice
 func TestRegisterIntentAndSubmitOffchainTxSameVtxo(t *testing.T) {
+	require.NoError(t, generateBlocks(1))
+
 	ctx := t.Context()
 	alice := setupClientWallet(t)
 	aliceClient := alice.Client()
@@ -4196,6 +5955,8 @@ func TestRegisterIntentAndSubmitOffchainTxSameVtxo(t *testing.T) {
 // the same vtxo. Y must be rejected by X's retained live reservation; accepting
 // it leaves two fully-signed ark txs competing for the same checkpoint output.
 func TestResubmitOffchainTxAfterFailedFinalize(t *testing.T) {
+	require.NoError(t, generateBlocks(1))
+
 	ctx := t.Context()
 	alice := setupClientWallet(t)
 	aliceClient := alice.Client()
@@ -4251,9 +6012,7 @@ func TestResubmitOffchainTxAfterFailedFinalize(t *testing.T) {
 	defer db.Close()
 	pingCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	if err := db.PingContext(pingCtx); err != nil {
-		t.Skipf("postgres not reachable (e2e running in light mode): %s", err)
-	}
+	require.NoError(t, db.PingContext(pingCtx))
 	lockTx, err := db.Begin()
 	require.NoError(t, err)
 	//nolint
@@ -4263,11 +6022,6 @@ func TestResubmitOffchainTxAfterFailedFinalize(t *testing.T) {
 		`SELECT txid FROM vtxo WHERE txid = $1 AND vout = $2 FOR UPDATE`,
 		vtxo.Txid, vtxo.VOut,
 	).Scan(&locked)
-	if err == sql.ErrNoRows {
-		// the pg container also runs in light mode, unused: a reachable
-		// database without the vtxo row means arkd is not on postgres
-		t.Skip("arkd is not backed by postgres (e2e running in light mode)")
-	}
 	require.NoError(t, err)
 
 	signedCheckpointsX, err := submit("X", txX)
@@ -4288,6 +6042,8 @@ func TestResubmitOffchainTxAfterFailedFinalize(t *testing.T) {
 
 // TestIntent tests intent registration and deletion functionality
 func TestIntent(t *testing.T) {
+	require.NoError(t, generateBlocks(1))
+
 	t.Run("register and delete", func(t *testing.T) {
 		ctx := t.Context()
 		alice := setupClientWallet(t)
@@ -4322,6 +6078,35 @@ func TestIntent(t *testing.T) {
 		// should fail because no intent is associated with the vtxos
 		err = alice.DeleteIntent(ctx, aliceVtxos, []clientlib.Utxo{}, nil)
 		require.Error(t, err)
+	})
+
+	t.Run("register and delete boarding only", func(t *testing.T) {
+		ctx := t.Context()
+		alice := setupClientWallet(t)
+		_, offchainAddr, boardingAddr, err := alice.Receive(ctx)
+		require.NoError(t, err)
+
+		faucetOnchainAndWait(t, boardingAddr.Address, 0.00021)
+		faucetOnchainAndWait(t, boardingAddr.Address, 0.00021)
+		raw := waitForOnchainUtxos(t, boardingAddr.Address, 2, false)
+		a := clientlib.Utxo{Outpoint: clientlib.Outpoint{Txid: raw[0].Txid, VOut: raw[0].Vout}, Amount: raw[0].Amount}
+		b := clientlib.Utxo{Outpoint: clientlib.Outpoint{Txid: raw[1].Txid, VOut: raw[1].Vout}, Amount: raw[1].Amount}
+
+		cosignerKey, err := btcec.NewPrivateKey()
+		require.NoError(t, err)
+		cosigners := []string{hex.EncodeToString(cosignerKey.PubKey().SerializeCompressed())}
+		outs := []clientlib.Receiver{{To: offchainAddr.Address, Amount: a.Amount}}
+
+		_, err = alice.RegisterIntent(ctx, nil, []clientlib.Utxo{a}, nil, outs, cosigners)
+		require.NoError(t, err)
+		require.NoError(t, alice.DeleteIntent(ctx, nil, []clientlib.Utxo{a}, nil))
+		_, err = alice.RegisterIntent(ctx, nil, []clientlib.Utxo{a}, nil, outs, cosigners)
+		require.NoError(t, err)
+		require.ErrorContains(
+			t, alice.DeleteIntent(ctx, nil, []clientlib.Utxo{b}, nil),
+			"no matching intents found for intent proof",
+		)
+		require.NoError(t, alice.DeleteIntent(ctx, nil, []clientlib.Utxo{a}, nil))
 	})
 
 	t.Run("concurrent register", func(t *testing.T) {
@@ -4833,6 +6618,8 @@ func TestIntent(t *testing.T) {
 
 // TestBan tests all supported ban scenarios
 func TestBan(t *testing.T) {
+	require.NoError(t, generateBlocks(1))
+
 	t.Run("failed to submit tree nonces", func(t *testing.T) {
 		alice := setupClientWallet(t)
 		aliceClient := alice.Client()
@@ -4914,6 +6701,148 @@ func TestBan(t *testing.T) {
 			To:     aliceAddr.Address,
 		}})
 		require.Error(t, err)
+	})
+
+	// Nonces that can't be aggregated would count the cosigner as submitted, so the nonce
+	// aggregation would fail the round for every participant and nobody would be banned. The
+	// submitter must be rejected and then banned like a cosigner who withheld her nonces.
+	t.Run("failed to submit valid tree nonces", func(t *testing.T) {
+		fixtures := []struct {
+			name  string
+			forge func(txids []string, key *btcec.PublicKey) (tree.TreeNonces, error)
+		}{
+			{
+				// the smallest set the gRPC handler lets through
+				name: "nonce for a txid not in the tree",
+				forge: func(_ []string, key *btcec.PublicKey) (tree.TreeNonces, error) {
+					var txid [32]byte
+					if _, err := rand.Read(txid[:]); err != nil {
+						return nil, err
+					}
+					return forgedNonces([]string{hex.EncodeToString(txid[:])}, key)
+				},
+			},
+			{
+				name: "invalid nonces for the cosigned txs",
+				forge: func(txids []string, _ *btcec.PublicKey) (tree.TreeNonces, error) {
+					nonces := make(tree.TreeNonces, len(txids))
+					for _, txid := range txids {
+						// 0x05 is not a valid prefix for a compressed point
+						nonces[txid] = &tree.Musig2Nonce{PubNonce: [66]byte{0x05}}
+					}
+					return nonces, nil
+				},
+			},
+		}
+
+		for _, f := range fixtures {
+			t.Run(f.name, func(t *testing.T) {
+				mallory := setupClientWallet(t)
+				vtxo := faucetOffchain(t, mallory, 0.001)
+
+				key, err := btcec.NewPrivateKey()
+				require.NoError(t, err)
+				signer := tree.NewTreeSignerSession(key)
+				args, base := registerBatchIntent(t, mallory, vtxo, signer.GetPublicKey(), signer)
+
+				var mu sync.Mutex
+				var roundId string
+				handler := &interposingHandler{
+					Handler: base, mu: &mu, roundId: &roundId,
+					beforeNonces: func(
+						ctx context.Context, event clientlib.TreeSigningStartedEvent,
+						vtxoTree *tree.TxTree,
+					) error {
+						txids, err := cosignedTxids(vtxoTree, signer.GetPublicKey())
+						if err != nil {
+							return err
+						}
+						nonces, err := f.forge(txids, key.PubKey())
+						if err != nil {
+							return err
+						}
+						if err := mallory.Client().SubmitTreeNonces(
+							ctx, event.Id, signer.GetPublicKey(), nonces,
+						); err != nil {
+							return err
+						}
+						// stop here, the production handler would submit mallory's real nonces
+						return fmt.Errorf("operator accepted mallory's useless tree nonces")
+					},
+				}
+
+				_, err = joinBatchBounded(t.Context(), args, batchsession.WithHandler(handler))
+				require.ErrorContains(t, err, "INVALID_TREE_NONCES")
+				requireNonceConviction(t, roundId, vtxo.Script)
+
+				// one conviction reaches the regtest ban threshold, so mallory can't reuse her coin
+				_, err = settleBounded(t.Context(), mallory)
+				require.ErrorContains(t, err, "VTXO_BANNED")
+			})
+		}
+	})
+
+	// Mallory registers alice's cosigner key with the other parity, which she learns when alice
+	// retries a failed batch with the same key. Alice is only sent the txs listing her exact key,
+	// so she must not be asked for nonces of mallory's ones.
+	t.Run("cosigner key sharing the x coordinate of another", func(t *testing.T) {
+		alice := setupClientWallet(t)
+		mallory := setupClientWallet(t)
+		aliceVtxo := faucetOffchain(t, alice, 0.001)
+		malloryVtxo := faucetOffchain(t, mallory, 0.001)
+
+		aliceKey, err := btcec.NewPrivateKey()
+		require.NoError(t, err)
+		aliceSigner := tree.NewTreeSignerSession(aliceKey)
+		// flip the parity byte to get a valid key with the same x coordinate as alice's, which
+		// musig2 treats as her x-only key while the server treats it as another cosigner
+		twinKey := aliceKey.PubKey().SerializeCompressed()
+		twinKey[0] ^= 1 // 0x02 <-> 0x03
+
+		// mallory holds no key for the twin, so she never sends its nonces
+		dummyKey, err := btcec.NewPrivateKey()
+		require.NoError(t, err)
+		mallorySigner := tree.NewTreeSignerSession(dummyKey)
+
+		aliceArgs, aliceBase := registerBatchIntent(
+			t, alice, aliceVtxo, aliceSigner.GetPublicKey(), aliceSigner,
+		)
+		malloryArgs, malloryBase := registerBatchIntent(
+			t, mallory, malloryVtxo, hex.EncodeToString(twinKey), mallorySigner,
+		)
+
+		var mu sync.Mutex
+		var aliceRound, malloryRound string
+		aliceHandler := &interposingHandler{Handler: aliceBase, mu: &mu, roundId: &aliceRound}
+		malloryHandler := &interposingHandler{Handler: malloryBase, mu: &mu, roundId: &malloryRound}
+
+		var aliceErr error
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, aliceErr = joinBatchBounded(
+				t.Context(), aliceArgs, batchsession.WithHandler(aliceHandler),
+			)
+		}()
+		go func() {
+			defer wg.Done()
+			// nolint:errcheck
+			joinBatchBounded(t.Context(), malloryArgs, batchsession.WithHandler(malloryHandler))
+		}()
+		wg.Wait()
+
+		require.NotEmpty(t, aliceRound)
+		require.Equal(t, aliceRound, malloryRound, "alice and mallory did not share a batch")
+		require.Error(t, aliceErr)
+		require.NotContains(t, aliceErr.Error(), "INVALID_TREE_NONCES")
+
+		requireNonceConviction(t, aliceRound, malloryVtxo.Script)
+		convictions, raw := convictionsByRound(t, aliceRound)
+		require.False(
+			t, bannedFor(convictions, aliceVtxo.Script, crimeNonceSubmission),
+			"alice was banned for mallory's txs: %s", raw,
+		)
 	})
 
 	t.Run("failed to submit tree signatures", func(t *testing.T) {
@@ -5516,7 +7445,7 @@ func TestBan(t *testing.T) {
 				// use a wrong script to create invalid signatures
 				fakeScript := []byte("random_script")
 
-				forfeitOutputAddr, err := btcutil.DecodeAddress(cfgData.ForfeitAddress, nil)
+				forfeitOutputAddr, err := arklib.DecodeBitcoinAddress(cfgData.ForfeitAddress, nil)
 				if err != nil {
 					return nil, err
 				}
@@ -5782,6 +7711,35 @@ func TestBan(t *testing.T) {
 		_, err = settleBounded(t.Context(), alice)
 		require.Error(t, err)
 	})
+
+	t.Run("manual ban bans without reaching the threshold", func(t *testing.T) {
+		alice := setupClientWallet(t)
+
+		// raise the ban threshold above the single conviction this test
+		// creates, so only a manual ban can ban the script on its own
+		threshold, err := getBanThreshold()
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			require.NoError(t, updateBanThreshold(threshold))
+		})
+		require.NoError(t, updateBanThreshold(3))
+
+		// faucet the alice's wallet
+		_, aliceAddr, _, err := alice.Receive(t.Context())
+		require.NoError(t, err)
+		aliceVtxo := faucetOffchain(t, alice, 0.001)
+
+		require.NoError(t, banScript(aliceVtxo.Script, "e2e manual ban"))
+
+		_, err = settleBounded(t.Context(), alice)
+		require.ErrorContains(t, err, "VTXO_BANNED")
+
+		_, err = sendOffChainBounded(t.Context(), alice, []clientlib.Receiver{{
+			Amount: aliceVtxo.Amount,
+			To:     aliceAddr.Address,
+		}})
+		require.ErrorContains(t, err, "VTXO_BANNED")
+	})
 }
 
 // TestUnauthenticatedCosignerSubmission checks that the operator refuses tree nonces and
@@ -5789,6 +7747,8 @@ func TestBan(t *testing.T) {
 // are whitelisted, and the live store only checks the pubkey is registered for the round.
 // Mallory learns alice's pubkey from the CosignersPubkeys list every participant receives.
 func TestUnauthenticatedCosignerSubmission(t *testing.T) {
+	require.NoError(t, generateBlocks(1))
+
 	// nonces first: this subtest bans nobody, so it cannot poison the one after it
 	t.Run("nonces", func(t *testing.T) {
 		res := runCosignerOverwrite(t, overwriteNonces)
@@ -5820,6 +7780,8 @@ func TestUnauthenticatedCosignerSubmission(t *testing.T) {
 // TestFee tests the fee calculation for the onboarding and settlement of the funds.
 // It first updates the 4 fee programs for intents.
 func TestFee(t *testing.T) {
+	require.NoError(t, generateBlocks(1))
+
 	preserveIntentFees(t)
 
 	fees := intentFees{
@@ -5992,6 +7954,8 @@ func TestFee(t *testing.T) {
 }
 
 func TestCollectedFees(t *testing.T) {
+	require.NoError(t, generateBlocks(1))
+
 	// Record timestamp before any rounds so every round in this test falls
 	// inside the query window.
 	startTime := time.Now().Unix()
@@ -6094,6 +8058,8 @@ func TestCollectedFees(t *testing.T) {
 }
 
 func TestAsset(t *testing.T) {
+	require.NoError(t, generateBlocks(1))
+
 	// This test ensures that an asset vtxo can be issued, transfered and then refreshed
 	t.Run("transfer and renew", func(t *testing.T) {
 		ctx := t.Context()
@@ -6128,7 +8094,7 @@ func TestAsset(t *testing.T) {
 		require.NoError(t, err)
 		require.NotEmpty(t, bobAddr)
 
-		_, err = sendOffChainBounded(
+		sendRes, err := sendOffChainBounded(
 			ctx, alice, []clientlib.Receiver{
 				{To: bobAddr.Address, Amount: 400, Assets: []clientlib.Asset{
 					{AssetId: assetId, Amount: transferAmount},
@@ -6140,6 +8106,39 @@ func TestAsset(t *testing.T) {
 		receiverAssetVtxos := waitForAssetVtxos(t, bob, assetId, 1)
 		require.Len(t, receiverAssetVtxos[0].Assets, 1)
 		requireVtxoHasAsset(t, receiverAssetVtxos[0], assetId, uint64(transferAmount))
+
+		// The indexer finds both holders without knowing their scripts. Its projection
+		// updates asynchronously, so wait for the transfer outputs to replace the issuance.
+		waitUntil(t, indexerWait, "the asset vtxos to update", func(ctx context.Context) error {
+			resp, err := alice.Indexer().GetVtxos(
+				ctx, clientlib.WithAssetIDs([]string{assetId}), clientlib.WithRenewableOnly(),
+			)
+			if err != nil {
+				return err
+			}
+			assetVtxos = resp.Vtxos
+			if len(assetVtxos) != 2 {
+				return fmt.Errorf(
+					"invalid number of vtxos fetched: expected 2, got %d", len(assetVtxos),
+				)
+			}
+			for _, vtxo := range assetVtxos {
+				if vtxo.Txid != sendRes.Txid {
+					return fmt.Errorf(
+						"invalid vtxo fetched: expected txid %s, got %s", sendRes.Txid, vtxo.Txid,
+					)
+				}
+			}
+			return nil
+		})
+
+		held := uint64(0)
+		for _, vtxo := range assetVtxos {
+			asset, found := findAssetInVtxo(vtxo, assetId)
+			require.True(t, found)
+			held += asset.Amount
+		}
+		require.Equal(t, uint64(supply), held)
 
 		bobBalance, err := bob.Balance(ctx)
 		require.NoError(t, err)
@@ -6469,6 +8468,8 @@ func TestAsset(t *testing.T) {
 }
 
 func TestGetAssetQueryChurn(t *testing.T) {
+	require.NoError(t, generateBlocks(1))
+
 	ctx := t.Context()
 
 	const supply = 200
@@ -6832,6 +8833,8 @@ func TestGetAssetQueryChurn(t *testing.T) {
 // The test passes when the sentinel stream observes at least one event and
 // reports no errors, proving the fanout survived the churn.
 func TestTxListenerChurn(t *testing.T) {
+	require.NoError(t, generateBlocks(1))
+
 	const (
 		testDuration           = 30 * time.Second
 		churnWorkers           = 8
@@ -7154,6 +9157,8 @@ func TestTxListenerChurn(t *testing.T) {
 // The test passes when at least one batch completes, the sentinel observes
 // events, and no sentinel errors are recorded.
 func TestEventListenerChurn(t *testing.T) {
+	require.NoError(t, generateBlocks(1))
+
 	const (
 		testDuration      = 40 * time.Second
 		churnWorkers      = 16
@@ -7487,6 +9492,8 @@ func TestEventListenerChurn(t *testing.T) {
 // to. Once the cutoff date has passed, both vtxo and boarding inputs locked to
 // the old key must be rejected.
 func TestDeprecatedSignerKey(t *testing.T) {
+	require.NoError(t, generateBlocks(1))
+
 	const (
 		oldSignerKey = "afcd3fa10f82a05fddc9574fdb13b3991b568e89cc39a72ba4401df8abef35f0"
 		newSignerKey = "1111111111111111111111111111111111111111111111111111111111111111"
@@ -7498,7 +9505,7 @@ func TestDeprecatedSignerKey(t *testing.T) {
 
 	// Restore the old signer key without deprecated keys for other integration tests
 	t.Cleanup(func() {
-		require.NoError(t, recreateArkdWallet(oldSignerKey, ""))
+		require.NoError(t, recreateArkdSigner(oldSignerKey, ""))
 	})
 
 	alice := setupClientWallet(t)
@@ -7533,7 +9540,7 @@ func TestDeprecatedSignerKey(t *testing.T) {
 	require.NotZero(t, int(balBefore.OffchainBalance.Total))
 
 	// rotate: new key current, old key deprecated with a cutoff date
-	require.NoError(t, recreateArkdWallet(
+	require.NoError(t, recreateArkdSigner(
 		newSignerKey, fmt.Sprintf("%s:%d", oldSignerKey, cutoffDate),
 	))
 
@@ -7609,7 +9616,7 @@ func TestDeprecatedSignerKey(t *testing.T) {
 		// rotate again, this time with a cutoff date in the past: the old key
 		// must no longer be accepted by the server.
 		expiredCutoff := time.Now().Add(-time.Hour).Unix()
-		require.NoError(t, recreateArkdWallet(
+		require.NoError(t, recreateArkdSigner(
 			newSignerKey, fmt.Sprintf("%s:%d", oldSignerKey, expiredCutoff),
 		))
 
@@ -7663,13 +9670,10 @@ func TestDeprecatedSignerKey(t *testing.T) {
 // What it covers is the end-to-end outcome, that fraud is punished after a hard
 // rotation. That no live signing happens on the way is pinned by
 // domain.TestForfeitTxReadyToBroadcast, and was confirmed on regtest by observing
-// the signer record no SignTransactionTapscript call in the fraud window.
-//
-// Stopping the signer to prove that here would need SIGNER_ADDR and WALLET_ADDR
-// pointing at different services. The regtest stack runs both on arkd-wallet:6060
-// and reacting to fraud needs the wallet half for LockConnectorUtxos, the anchor
-// bump and the broadcast.
+// the signer record no SignTransaction call in the fraud window.
 func TestEagerForfeitSurvivesWalletRotation(t *testing.T) {
+	require.NoError(t, generateBlocks(1))
+
 	const (
 		oldSignerKey = "afcd3fa10f82a05fddc9574fdb13b3991b568e89cc39a72ba4401df8abef35f0"
 		newSignerKey = "2222222222222222222222222222222222222222222222222222222222222222"
@@ -7678,7 +9682,7 @@ func TestEagerForfeitSurvivesWalletRotation(t *testing.T) {
 
 	// restore the old signer key (no deprecated keys) for other integration tests
 	t.Cleanup(func() {
-		require.NoError(t, recreateArkdWallet(oldSignerKey, ""))
+		require.NoError(t, recreateArkdSigner(oldSignerKey, ""))
 	})
 
 	client := setupClientWallet(t)
@@ -7737,7 +9741,7 @@ func TestEagerForfeitSurvivesWalletRotation(t *testing.T) {
 
 	// hard rotation: new signer key, NO deprecated key. The forfeit was already
 	// signed with the old key at collection time, so it must remain broadcastable.
-	require.NoError(t, recreateArkdWallet(newSignerKey, ""))
+	require.NoError(t, recreateArkdSigner(newSignerKey, ""))
 
 	// confirm the rotation is a clean switch: no deprecated keys remain
 	info, err := client.Client().GetInfo(ctx)

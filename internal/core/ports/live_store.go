@@ -15,6 +15,12 @@ import (
 	"github.com/btcsuite/btcd/btcec/v2"
 )
 
+var ErrUtxosAlreadyExist = fmt.Errorf("one or more utxos already exist in cache")
+
+// ErrOffchainTxInputAlreadySpent is returned by OffChainTxStore.Add when one of the tx's inputs is
+// already spent by another cached offchain tx.
+var ErrOffchainTxInputAlreadySpent = fmt.Errorf("already spent by another offchain tx")
+
 type LiveStore interface {
 	Intents() IntentStore
 	ForfeitTxs() ForfeitTxsStore
@@ -23,6 +29,7 @@ type LiveStore interface {
 	ConfirmationSessions() ConfirmationSessionsStore
 	TreeSigingSessions() TreeSigningSessionsStore
 	BoardingInputs() BoardingInputsStore
+	CosignedUtxos() CosignedUtxosStore
 	Settings() SettingsStore
 }
 
@@ -31,19 +38,29 @@ type IntentStore interface {
 	Push(
 		ctx context.Context, intent domain.Intent, boardingInputs []BoardingInput, cosignersPublicKeys []string,
 	) error
-	Pop(ctx context.Context, num int64) ([]TimedIntent, error)
+	// Pop picks intents from the queue for the given batch and moves the vtxos from the intent
+	// queue to a temporary one that is cleared with DeleteVtxos.
+	Pop(ctx context.Context, num int64, roundId string) ([]TimedIntent, error)
 	GetSelectedIntents(ctx context.Context) ([]TimedIntent, error)
 	// TODO uncomment when we have a way to register outputs outside of intent proof
 	// Update(intent domain.Intent, cosignersPublicKeys []string) error
 	Delete(ctx context.Context, ids []string) error
 	DeleteAll(ctx context.Context) error
-	DeleteVtxos(ctx context.Context) error
+	// DeleteVtxos removes all vtxos that Pop picked for the given batch.
+	DeleteVtxos(ctx context.Context, roundId string) error
 	ViewAll(ctx context.Context, ids []string) ([]TimedIntent, error)
-	IncludesAny(ctx context.Context, outpoints []domain.Outpoint) (bool, string)
+	// IncludesAny returns the given outpoints that a queued intent already
+	// includes, in the order they were given, and nil otherwise.
+	IncludesAny(ctx context.Context, outpoints []domain.Outpoint) ([]domain.Outpoint, error)
 }
 
 type ForfeitTxsStore interface {
-	Init(ctx context.Context, connectors tree.FlatTxTree, intents []domain.Intent) error
+	Init(
+		ctx context.Context,
+		roundId string,
+		connectors tree.FlatTxTree,
+		intents []domain.Intent,
+	) error
 	Sign(ctx context.Context, txs []string) error
 	Reset(ctx context.Context) error
 	Pop(ctx context.Context) ([]string, error)
@@ -57,7 +74,14 @@ type OffChainTxStore interface {
 	Add(ctx context.Context, offchainTx domain.OffchainTx) error
 	Remove(ctx context.Context, arkTxid string) error
 	Get(ctx context.Context, arkTxid string) (*domain.OffchainTx, error)
-	Includes(ctx context.Context, outpoint domain.Outpoint) (bool, error)
+	// IncludesAny returns the given outpoints that another cached offchain tx
+	// already spends, in the order they were given, and nil otherwise.
+	IncludesAny(ctx context.Context, outpoints []domain.Outpoint) ([]domain.Outpoint, error)
+	// LockFinalization waits until it acquires the txid's lock or the context is canceled.
+	// The lock expires after ttl, which must be positive, to allow recovery after a crash.
+	LockFinalization(ctx context.Context, arkTxid string, ttl time.Duration) error
+	// UnlockFinalization releases a successfully acquired lock.
+	UnlockFinalization(ctx context.Context, arkTxid string) error
 }
 
 type CurrentRoundStore interface {
@@ -98,6 +122,12 @@ type BoardingInputsStore interface {
 	) error
 	GetSignatures(ctx context.Context, batchId string) (map[uint32]SignedBoardingInput, error)
 	DeleteSignatures(ctx context.Context, batchId string) error
+}
+
+type CosignedUtxosStore interface {
+	AddUtxos(ctx context.Context, outpoints []domain.Outpoint) error
+	RemoveUtxos(ctx context.Context, outpoints []domain.Outpoint) error
+	IncludesAny(ctx context.Context, outpoints []domain.Outpoint) ([]domain.Outpoint, error)
 }
 
 type SettingsStore interface {

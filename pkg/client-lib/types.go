@@ -13,9 +13,8 @@ import (
 	"github.com/arkade-os/arkd/pkg/ark-lib/script"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/txscript"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 )
 
 type ServerParams struct {
@@ -173,6 +172,10 @@ type Vtxo struct {
 	Assets          []Asset
 	Tapscripts      []string
 	SigningClosure  script.Closure
+	// ConditionWitness holds the extra witness elements that satisfy a condition
+	// closure's script. It is set only when spending through such a closure and is
+	// carried onto both the ark input and its checkpoint by the tx builder.
+	ConditionWitness wire.TxWitness
 }
 
 type Asset struct {
@@ -313,6 +316,24 @@ func (u Utxo) ParseClosure() ([]byte, *arklib.TaprootMerkleProof, error) {
 	return pkScript, leafProof, nil
 }
 
+type UtxoSpend struct {
+	Txid              string
+	ConfirmedAtTime   time.Time
+	ConfirmedAtHeight uint64
+}
+
+type CosignedUtxo struct {
+	Outpoint
+	Amount        uint64
+	Script        string
+	BroadcastedAt time.Time
+	Spend         UtxoSpend
+}
+
+func (u CosignedUtxo) IsConfirmed() bool {
+	return u.Spend.ConfirmedAtHeight > 0 || !u.Spend.ConfirmedAtTime.IsZero()
+}
+
 type Receiver struct {
 	To     string
 	Amount uint64
@@ -320,7 +341,7 @@ type Receiver struct {
 }
 
 func (r Receiver) IsOnchain() bool {
-	_, err := btcutil.DecodeAddress(r.To, nil)
+	_, err := arklib.DecodeBitcoinAddress(r.To, nil)
 	return err == nil
 }
 
@@ -331,7 +352,7 @@ func (o Receiver) ToTxOut() (*wire.TxOut, bool, error) {
 	arkAddress, err := arklib.DecodeAddressV0(o.To)
 	if err != nil {
 		// Decode onchain address
-		btcAddress, err := btcutil.DecodeAddress(o.To, nil)
+		btcAddress, err := arklib.DecodeBitcoinAddress(o.To, nil)
 		if err != nil {
 			return nil, false, err
 		}

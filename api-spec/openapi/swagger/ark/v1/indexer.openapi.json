@@ -657,7 +657,164 @@
         }
       }
     },
+    "/v1/indexer/utxos": {
+      "get": {
+        "tags": [
+          "IndexerService"
+        ],
+        "description": "GetUtxos returns the utxos spent with the server's signature, either boarding utxos\nsettled in a batch or utxos cosigned with CosignOnchainTx, by script or by outpoint.",
+        "operationId": "IndexerService_GetUtxos",
+        "parameters": [
+          {
+            "name": "scripts",
+            "in": "query",
+            "description": "Either specify a list of scripts.",
+            "schema": {
+              "minItems": 1,
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "name": "outpoints",
+            "in": "query",
+            "description": "Or specify a list of outpoints. The 2 filters are mutually exclusive.",
+            "schema": {
+              "minItems": 1,
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "name": "page.size",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "page.index",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "a successful response.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GetUtxosResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/indexer/virtualTx/{txids}": {
+      "get": {
+        "tags": [
+          "IndexerService"
+        ],
+        "description": "GetVirtualTxs returns the virtual transactions in hex format for the specified txids.\nThe response may be paginated if the results span multiple pages.",
+        "operationId": "IndexerService_GetVirtualTxs2",
+        "parameters": [
+          {
+            "name": "txids",
+            "in": "path",
+            "required": true,
+            "style": "simple",
+            "schema": {
+              "minItems": 1,
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "name": "token",
+            "in": "query",
+            "description": "Valid auth_token can also be used if the ownership has already been proved.\nA valid token obtained from GetVtxoChain rpc can be recycled for this request.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "page.size",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "page.index",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "intent.proof",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "intent.message",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "a successful response.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GetVirtualTxsResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/indexer/virtualTxs": {
       "get": {
         "tags": [
           "IndexerService"
@@ -667,9 +824,7 @@
         "parameters": [
           {
             "name": "txids",
-            "in": "path",
-            "required": true,
-            "style": "simple",
+            "in": "query",
             "schema": {
               "minItems": 1,
               "type": "array",
@@ -842,7 +997,7 @@
         "tags": [
           "IndexerService"
         ],
-        "description": "GetVtxos returns the list of vtxos based on the provided filter. Vtxos can be retrieved either\nby addresses or by outpoints, and optionally filtered by spendable or spent only.\nThe response may be paginated if the results span multiple pages.",
+        "description": "GetVtxos returns the list of vtxos based on the provided filter. Vtxos can be retrieved\nby addresses, by outpoints or by asset ids, and optionally filtered by spendable or spent only.\nThe response may be paginated if the results span multiple pages.",
         "operationId": "IndexerService_GetVtxos",
         "parameters": [
           {
@@ -860,7 +1015,7 @@
           {
             "name": "outpoints",
             "in": "query",
-            "description": "Or specify a list of vtxo outpoints. The 2 filters are mutually exclusive.",
+            "description": "Or specify a list of vtxo outpoints. The scripts, outpoints and asset_ids filters are\nmutually exclusive.",
             "schema": {
               "minItems": 1,
               "type": "array",
@@ -872,7 +1027,7 @@
           {
             "name": "spendableOnly",
             "in": "query",
-            "description": "The spendable_only, spent_only, recoverable_only, pending_only and\nrenewable_only filters are mutually exclusive, and are applied only when\nthe scripts filter is used. They are ignored when querying by outpoints.\nRetrieve only spendable vtxos",
+            "description": "The spendable_only, spent_only, recoverable_only, pending_only and\nrenewable_only filters are mutually exclusive, and are applied only when\nthe scripts or asset_ids filter is used. They are ignored when querying by\noutpoints.\nRetrieve only spendable vtxos",
             "schema": {
               "type": "boolean"
             }
@@ -925,6 +1080,18 @@
             "description": "Retrieve the union of the spendable and recoverable vtxos.",
             "schema": {
               "type": "boolean"
+            }
+          },
+          {
+            "name": "assetIds",
+            "in": "query",
+            "description": "Or specify a list of asset ids to retrieve every vtxo that held any of them, spent ones\nincluded. Use renewable_only for the current holders. At most 10 per request.",
+            "schema": {
+              "minItems": 1,
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
             }
           },
           {
@@ -1169,6 +1336,45 @@
           }
         }
       },
+      "GetUtxosRequest": {
+        "title": "GetUtxosRequest",
+        "type": "object",
+        "properties": {
+          "outpoints": {
+            "type": "array",
+            "description": "Or specify a list of outpoints. The 2 filters are mutually exclusive.",
+            "items": {
+              "type": "string"
+            }
+          },
+          "page": {
+            "$ref": "#/components/schemas/IndexerPageRequest",
+            "description": "Option to page the response."
+          },
+          "scripts": {
+            "type": "array",
+            "description": "Either specify a list of scripts.",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "GetUtxosResponse": {
+        "title": "GetUtxosResponse",
+        "type": "object",
+        "properties": {
+          "page": {
+            "$ref": "#/components/schemas/IndexerPageResponse"
+          },
+          "utxos": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/IndexerUtxo"
+            }
+          }
+        }
+      },
       "GetVirtualTxsRequest": {
         "title": "GetVirtualTxsRequest",
         "type": "object",
@@ -1321,6 +1527,13 @@
             "description": "Include only vtxos with last update after the given unix time in milliseconds.\nA value of 0 means no lower bound.",
             "format": "int64"
           },
+          "assetIds": {
+            "type": "array",
+            "description": "Or specify a list of asset ids to retrieve every vtxo that held any of them, spent ones\nincluded. Use renewable_only for the current holders. At most 10 per request.",
+            "items": {
+              "type": "string"
+            }
+          },
           "before": {
             "type": "integer",
             "description": "Include only vtxos with last update before the given unix time in milliseconds,\ngreater value than the after when specified. A value of 0 means no upper bound.",
@@ -1328,7 +1541,7 @@
           },
           "outpoints": {
             "type": "array",
-            "description": "Or specify a list of vtxo outpoints. The 2 filters are mutually exclusive.",
+            "description": "Or specify a list of vtxo outpoints. The scripts, outpoints and asset_ids filters are\nmutually exclusive.",
             "items": {
               "type": "string"
             }
@@ -1357,7 +1570,7 @@
           },
           "spendableOnly": {
             "type": "boolean",
-            "description": "The spendable_only, spent_only, recoverable_only, pending_only and\nrenewable_only filters are mutually exclusive, and are applied only when\nthe scripts filter is used. They are ignored when querying by outpoints.\nRetrieve only spendable vtxos"
+            "description": "The spendable_only, spent_only, recoverable_only, pending_only and\nrenewable_only filters are mutually exclusive, and are applied only when\nthe scripts or asset_ids filter is used. They are ignored when querying by\noutpoints.\nRetrieve only spendable vtxos"
           },
           "spentOnly": {
             "type": "boolean",
@@ -1618,6 +1831,50 @@
         ],
         "type": "string",
         "default": "INDEXER_TX_TYPE_UNSPECIFIED"
+      },
+      "IndexerUtxo": {
+        "title": "IndexerUtxo",
+        "type": "object",
+        "properties": {
+          "amount": {
+            "type": "integer",
+            "format": "uint64"
+          },
+          "broadcastedAt": {
+            "type": "integer",
+            "description": "When the tx spending the utxo was broadcasted.",
+            "format": "int64"
+          },
+          "outpoint": {
+            "$ref": "#/components/schemas/IndexerOutpoint"
+          },
+          "script": {
+            "type": "string"
+          },
+          "spend": {
+            "$ref": "#/components/schemas/IndexerUtxoSpend"
+          }
+        }
+      },
+      "IndexerUtxoSpend": {
+        "title": "IndexerUtxoSpend",
+        "type": "object",
+        "properties": {
+          "confirmedAtHeight": {
+            "type": "integer",
+            "description": "Zero if unconfirmed.",
+            "format": "uint64"
+          },
+          "confirmedAtTime": {
+            "type": "integer",
+            "description": "Zero if unconfirmed.",
+            "format": "int64"
+          },
+          "txid": {
+            "type": "string",
+            "description": "Txid of the tx spending the utxo."
+          }
+        }
       },
       "IndexerVtxo": {
         "title": "IndexerVtxo",

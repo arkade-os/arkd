@@ -31,7 +31,6 @@ const (
 	scheduledSessionPeriodFlagName    = "period"
 	roundMinParticipantsFlagName      = "round-min-participants"
 	roundMaxParticipantsFlagName      = "round-max-participants"
-	signerKeyFlagName                 = "signer-prvkey"
 	signerUrlFlagName                 = "signer-url"
 	tokenFlagName                     = "token"
 	convictionIdsFlagName             = "ids"
@@ -76,6 +75,7 @@ const (
 	buildVersionHeaderFlagName            = "build-version-header"
 	buildVersionHeaderRequiredFlagName    = "build-version-header-required"
 	digestHeaderRequiredFlagName          = "digest-header-required"
+	finalizationLockTTLFlagName           = "finalization-lock-ttl"
 	batchTriggerFlagName                  = "batch-trigger"
 
 	dateFormat         = time.DateOnly
@@ -83,6 +83,10 @@ const (
 )
 
 var (
+	finalizationLockTTLFlag = &cli.IntFlag{
+		Name:  finalizationLockTTLFlagName,
+		Usage: "the offchain finalization lock TTL in seconds (must be positive)",
+	}
 	urlFlag = &cli.StringFlag{
 		Name:  urlFlagName,
 		Usage: "the url where to reach ark server",
@@ -193,10 +197,6 @@ var (
 	roundMaxParticipantsFlag = &cli.IntFlag{
 		Name:  roundMaxParticipantsFlagName,
 		Usage: "the max number of participants per round",
-	}
-	signerKeyFlag = &cli.StringFlag{
-		Name:  signerKeyFlagName,
-		Usage: "the private key to be loaded to arkd wallet and used as signer",
 	}
 	signerUrlFlag = &cli.StringFlag{
 		Name:  signerUrlFlagName,

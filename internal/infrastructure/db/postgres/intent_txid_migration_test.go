@@ -7,14 +7,13 @@ import (
 	"testing"
 
 	pgdb "github.com/arkade-os/arkd/internal/infrastructure/db/postgres"
-	"github.com/btcsuite/btcd/btcutil/psbt"
+	"github.com/btcsuite/btcd/psbt/v2"
 	"github.com/stretchr/testify/require"
 )
 
 func TestIntentTxidMigration(t *testing.T) {
 	ctx := context.Background()
-	dsn := "postgres://root:secret@localhost:5432/event?sslmode=disable"
-	db, err := sql.Open("postgres", dsn)
+	db, err := sql.Open("postgres", pgEventConnect)
 	require.NoError(t, err)
 
 	t.Cleanup(func() {

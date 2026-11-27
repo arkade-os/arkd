@@ -232,7 +232,9 @@ func (h *handler) GetEventStream(
 	topics := req.GetTopics()
 	listener := newListener[*arkv1.GetEventStreamResponse](uuid.NewString(), topics)
 
-	h.eventsListenerHandler.pushListener(listener)
+	if err := h.eventsListenerHandler.pushListener(listener); err != nil {
+		return err
+	}
 	defer h.eventsListenerHandler.removeListener(listener.id)
 
 	// immediately send a stream started event
@@ -308,7 +310,7 @@ func (h *handler) UpdateStreamTopics(
 		if err := h.eventsListenerHandler.overwriteTopics(
 			req.GetStreamId(), req.GetOverwrite().GetTopics(),
 		); err != nil {
-			return nil, status.Error(codes.NotFound, err.Error())
+			return nil, err
 		}
 		return &arkv1.UpdateStreamTopicsResponse{
 			AllTopics: h.eventsListenerHandler.getTopics(req.GetStreamId()),
@@ -326,14 +328,14 @@ func (h *handler) UpdateStreamTopics(
 			if err := h.eventsListenerHandler.addTopics(
 				req.GetStreamId(), modify.GetAddTopics(),
 			); err != nil {
-				return nil, status.Error(codes.NotFound, err.Error())
+				return nil, err
 			}
 		}
 		if len(modify.GetRemoveTopics()) > 0 {
 			if err := h.eventsListenerHandler.removeTopics(
 				req.GetStreamId(), modify.GetRemoveTopics(),
 			); err != nil {
-				return nil, status.Error(codes.NotFound, err.Error())
+				return nil, err
 			}
 		}
 		return &arkv1.UpdateStreamTopicsResponse{
@@ -363,7 +365,6 @@ func (h *handler) SubmitTx(
 	if err != nil {
 		return nil, err
 	}
-
 	return &arkv1.SubmitTxResponse{
 		ArkTxid:             tx.TxId,
 		FinalArkTx:          tx.FinalArkTx,
@@ -425,13 +426,30 @@ func (h *handler) GetPendingTx(
 	return &arkv1.GetPendingTxResponse{PendingTxs: pendingTxsProto}, nil
 }
 
+func (h *handler) CosignOnchainTx(
+	ctx context.Context, req *arkv1.CosignOnchainTxRequest,
+) (*arkv1.CosignOnchainTxResponse, error) {
+	if len(req.GetTx()) <= 0 {
+		return nil, status.Error(codes.InvalidArgument, "missing tx")
+	}
+
+	txid, err := h.svc.CosignOnchainTx(ctx, req.GetTx())
+	if err != nil {
+		return nil, err
+	}
+
+	return &arkv1.CosignOnchainTxResponse{Txid: txid}, nil
+}
+
 func (h *handler) GetTransactionsStream(
 	_ *arkv1.GetTransactionsStreamRequest,
 	stream arkv1.ArkService_GetTransactionsStreamServer,
 ) error {
 	listener := newListener[*arkv1.GetTransactionsStreamResponse](uuid.NewString(), []string{})
 
-	h.transactionsListenerHandler.pushListener(listener)
+	if err := h.transactionsListenerHandler.pushListener(listener); err != nil {
+		return err
+	}
 
 	defer func() {
 		h.transactionsListenerHandler.removeListener(listener.id)

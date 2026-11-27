@@ -5,13 +5,13 @@ import (
 	"fmt"
 
 	"github.com/arkade-os/arkd/internal/core/domain"
+	arklib "github.com/arkade-os/arkd/pkg/ark-lib"
 	"github.com/arkade-os/arkd/pkg/ark-lib/script"
 	"github.com/arkade-os/arkd/pkg/ark-lib/tree"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/chaincfg"
-	"github.com/btcsuite/btcd/txscript"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 )
 
 func getOnchainOutputs(
@@ -21,7 +21,7 @@ func getOnchainOutputs(
 	for _, intent := range intents {
 		for _, receiver := range intent.Receivers {
 			if receiver.IsOnchain() {
-				receiverAddr, err := btcutil.DecodeAddress(receiver.OnchainAddress, network)
+				receiverAddr, err := arklib.DecodeBitcoinAddress(receiver.OnchainAddress, network)
 				if err != nil {
 					return nil, err
 				}
@@ -53,6 +53,12 @@ func getOutputVtxosLeaves(
 
 	leaves := make([]tree.Leaf, 0)
 	for i, intent := range intents {
+		// A leaf with no vtxo would put a 0-sat output next to the anchor in its parent tx, and
+		// two dust outputs make that tx non-standard, blocking the unroll of its siblings.
+		if !intent.HasOffchainReceiver() {
+			continue
+		}
+
 		leafOutputs := make([]tree.LeafOutput, 0)
 
 		for _, receiver := range intent.Receivers {

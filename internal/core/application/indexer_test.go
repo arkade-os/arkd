@@ -10,9 +10,9 @@ import (
 	"testing"
 
 	"github.com/arkade-os/arkd/internal/core/domain"
-	"github.com/btcsuite/btcd/btcutil/psbt"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/psbt/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
@@ -107,7 +107,7 @@ func TestPaginate(t *testing.T) {
 		}
 	})
 
-	t.Run("nil page returns everything unpaginated", func(t *testing.T) {
+	t.Run("nil page returns everything", func(t *testing.T) {
 		got, resp := paginate(items, nil, 3)
 		require.Equal(t, items, got)
 		require.Equal(t, PageResp{}, resp)
@@ -152,6 +152,42 @@ func TestPaginate(t *testing.T) {
 				require.Empty(t, got)
 				require.GreaterOrEqual(t, resp.Next, int32(0))
 				require.GreaterOrEqual(t, resp.Total, int32(0))
+			})
+		}
+	})
+
+	// The db-side paging must produce the same page and PageResp as paginate.
+	t.Run("db side paging agrees with paginate", func(t *testing.T) {
+		const maxSize = int32(3)
+
+		pages := []*Page{
+			{PageNum: 1, PageSize: 2},
+			{PageNum: 2, PageSize: 2},
+			{PageNum: 3, PageSize: 2},
+			{PageNum: 5, PageSize: 2},
+			{PageNum: 1, PageSize: 0},
+			{PageNum: 0, PageSize: -1},
+			{PageNum: 1, PageSize: 1000},
+			{PageNum: math.MaxInt32, PageSize: 3}, // offset must saturate, not wrap
+		}
+
+		for _, params := range pages {
+			name := fmt.Sprintf("num %d size %d", params.PageNum, params.PageSize)
+
+			t.Run(name, func(t *testing.T) {
+				copied := *params
+				wantItems, wantResp := paginate(items, &copied, maxSize)
+
+				pageNum, pageSize, offset := resolvePage(params, maxSize)
+				require.Equal(t, wantResp, pageRespFor(pageNum, pageSize, int32(len(items))))
+				require.GreaterOrEqual(t, offset, int32(0), "offset must never wrap negative")
+
+				gotItems := []int{}
+				if int(offset) < len(items) {
+					end := min(int(offset+pageSize), len(items))
+					gotItems = items[offset:end]
+				}
+				require.Equal(t, wantItems, gotItems)
 			})
 		}
 	})
@@ -1251,17 +1287,6 @@ func (m *mockVtxoRepoForIndexer) GetAllSweepableUnrolledVtxos(
 ) ([]domain.Vtxo, error) {
 	return nil, nil
 }
-func (m *mockVtxoRepoForIndexer) GetAllVtxos(ctx context.Context) ([]domain.Vtxo, error) {
-	return nil, nil
-}
-
-func (m *mockVtxoRepoForIndexer) GetAllVtxosWithPubKeys(
-	ctx context.Context,
-	pubkeys []string,
-	after, before int64,
-) ([]domain.Vtxo, error) {
-	return nil, nil
-}
 
 func (m *mockVtxoRepoForIndexer) GetExpiringLiquidity(
 	ctx context.Context,
@@ -1295,6 +1320,12 @@ func (m *mockVtxoRepoForIndexer) GetSweepableVtxosByCommitmentTxid(
 	return nil, nil
 }
 
+func (m *mockVtxoRepoForIndexer) GetSweepableVtxosByCommitmentTxids(
+	context.Context, []string,
+) ([]domain.Outpoint, error) {
+	return nil, nil
+}
+
 func (m *mockVtxoRepoForIndexer) GetAllChildrenVtxos(
 	ctx context.Context,
 	outpoint domain.Outpoint,
@@ -1324,19 +1355,27 @@ func (m *mockVtxoRepoForIndexer) GetVtxoPubKeysByCommitmentTxids(
 	return nil, nil
 }
 
-func (m *mockVtxoRepoForIndexer) GetPendingSpentVtxosWithPubKeys(
-	ctx context.Context,
-	pubkeys []string,
-	after, before int64,
-) ([]domain.Vtxo, error) {
-	return nil, nil
-}
-
 func (m *mockVtxoRepoForIndexer) GetPendingSpentVtxosWithOutpoints(
 	ctx context.Context,
 	outpoints []domain.Outpoint,
 ) ([]domain.Vtxo, error) {
 	return nil, nil
+}
+
+func (m *mockVtxoRepoForIndexer) GetVtxosWithPubKeys(
+	ctx context.Context,
+	filter domain.VtxoFilter,
+	page domain.Page,
+) ([]domain.Vtxo, int32, error) {
+	return nil, 0, nil
+}
+
+func (m *mockVtxoRepoForIndexer) GetVtxosWithAssets(
+	ctx context.Context,
+	filter domain.VtxoFilter,
+	page domain.Page,
+) ([]domain.Vtxo, int32, error) {
+	return nil, 0, nil
 }
 func (m *mockVtxoRepoForIndexer) Close() {}
 
@@ -1510,6 +1549,16 @@ func (m *mockOffchainTxRepoForIndexer) AddOrUpdateOffchainTx(
 	return nil
 }
 
+func (m *mockOffchainTxRepoForIndexer) GetCheckpointTxs(
+	ctx context.Context, txids []string,
+) ([]string, error) {
+	args := m.Called(ctx, txids)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).([]string), args.Error(1)
+}
+
 func (m *mockOffchainTxRepoForIndexer) Close() {}
 
 type mockRepoManagerForIndexer struct {
@@ -1533,14 +1582,26 @@ func (m *mockRepoManagerForIndexer) OffchainTxs() domain.OffchainTxRepository {
 	}
 	return m.offchainTxs
 }
-func (m *mockRepoManagerForIndexer) Convictions() domain.ConvictionRepository                { return nil }
-func (m *mockRepoManagerForIndexer) Assets() domain.AssetRepository                          { return nil }
-func (m *mockRepoManagerForIndexer) Settings() domain.SettingsRepository                     { return nil }
-func (m *mockRepoManagerForIndexer) RegisterBatchUpdateHandler(func(data domain.Round))      {}
-func (m *mockRepoManagerForIndexer) RegisterOffchainTxUpdateHandler(func(domain.OffchainTx)) {}
-func (m *mockRepoManagerForIndexer) RegisterSettingsUpdateHandler(func(domain.Settings, []string)) {
+func (m *mockRepoManagerForIndexer) Convictions() domain.ConvictionRepository {
+	return nil
 }
-func (m *mockRepoManagerForIndexer) Close() {}
+func (m *mockRepoManagerForIndexer) Assets() domain.AssetRepository {
+	return nil
+}
+func (m *mockRepoManagerForIndexer) Settings() domain.SettingsRepository {
+	return nil
+}
+func (m *mockRepoManagerForIndexer) CosignedUtxos() domain.UtxoRepository {
+	return nil
+}
+func (m *mockRepoManagerForIndexer) Reconcile() error {
+	return nil
+}
+func (m *mockRepoManagerForIndexer) RegisterBatchUpdateHandler(func(data domain.Round))            {}
+func (m *mockRepoManagerForIndexer) RegisterOffchainTxUpdateHandler(func(domain.OffchainTx))       {}
+func (m *mockRepoManagerForIndexer) RegisterOnchainTxUpdateHandler(func(domain.OnchainTx))         {}
+func (m *mockRepoManagerForIndexer) RegisterSettingsUpdateHandler(func(domain.Settings, []string)) {}
+func (m *mockRepoManagerForIndexer) Close()                                                        {}
 
 // newTestIndexer creates a fresh set of mock repos and an indexerService for testing.
 func newChainTestIndexer() (

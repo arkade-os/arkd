@@ -3,11 +3,11 @@ package db_test
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
 	"fmt"
 	"math"
 	"math/big"
-	"os"
 	"reflect"
 	"slices"
 	"sort"
@@ -23,10 +23,11 @@ import (
 	"github.com/arkade-os/arkd/pkg/ark-lib/asset"
 	"github.com/arkade-os/arkd/pkg/ark-lib/tree"
 	arkerrors "github.com/arkade-os/arkd/pkg/errors"
-	"github.com/btcsuite/btcd/btcutil/psbt"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/psbt/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	grpccodes "google.golang.org/grpc/codes"
@@ -143,36 +144,18 @@ var (
 	endTimestamp = now.Add(3 * time.Second).Unix()
 )
 
-func TestMain(m *testing.M) {
-	m.Run()
-	_ = os.Remove("test.db")
-}
-
 func TestService(t *testing.T) {
-	dbDir := t.TempDir()
-	pgDns := "postgresql://root:secret@127.0.0.1:5432/projection?sslmode=disable"
-	pgEventDns := "postgresql://root:secret@127.0.0.1:5432/event?sslmode=disable"
 	tests := []struct {
 		name   string
 		config db.ServiceConfig
 	}{
 		{
-			name: "repo_manager_with_sqlite_stores",
-			config: db.ServiceConfig{
-				EventStoreType:   "badger",
-				DataStoreType:    "sqlite",
-				EventStoreConfig: []interface{}{"", nil},
-				DataStoreConfig:  []interface{}{dbDir},
-				Settings:         validSettings(),
-			},
-		},
-		{
 			name: "repo_manager_with_postgres_stores",
 			config: db.ServiceConfig{
 				EventStoreType:   "postgres",
 				DataStoreType:    "postgres",
-				EventStoreConfig: []interface{}{pgEventDns, false, pgdb.ConnectionConfig{}},
-				DataStoreConfig:  []interface{}{pgDns, false, pgdb.ConnectionConfig{}},
+				EventStoreConfig: []interface{}{pgEventConnect(t), false, pgdb.ConnectionConfig{}},
+				DataStoreConfig:  []interface{}{pgConnect(t), false, pgdb.ConnectionConfig{}},
 				Settings:         validSettings(),
 			},
 		},
@@ -194,6 +177,10 @@ func TestService(t *testing.T) {
 			testOffchainTxRepository(t, svc)
 			testAssetRepository(t, svc)
 			testVtxoRepository(t, svc)
+			testUtxoRepository(t, svc)
+			testGetVtxosBatch(t, svc)
+			testVtxosWithPubKeysPage(t, svc)
+			testVtxosWithAssetsPage(t, svc)
 			// After testVtxoRepository: the sweeps aggregate joins leaf vtxos, so
 			// the vtxo tables must exist and be writable by now.
 			testScheduledSweeps(t, svc)
@@ -623,6 +610,12 @@ func testRoundRepository(t *testing.T, svc ports.RepoManager) {
 		require.NotNil(t, roundByTxid)
 		roundsMatch(t, *finalizedRound, *roundByTxid)
 
+		commitmentTxids, err := svc.Rounds().GetRoundsWithCommitmentTxids(
+			ctx, []string{commitmentTxid, txida, "nonexistent"},
+		)
+		require.NoError(t, err)
+		require.Equal(t, map[string]any{commitmentTxid: nil}, commitmentTxids)
+
 		txs, err := svc.Rounds().GetTxsWithTxids(ctx, []string{
 			txida,                  // forfeit tx
 			vtxoTree[1].Txid,       // tree tx
@@ -791,18 +784,10 @@ func testVtxoRepository(t *testing.T, svc ports.RepoManager) {
 		require.NotEmpty(t, spendableVtxos)
 		require.Empty(t, spentVtxos)
 
-		initialVtxos, err := svc.Vtxos().GetAllVtxos(ctx)
-		require.NoError(t, err)
-		require.Greater(t, len(initialVtxos), 0)
-
-		totVtxos := len(initialVtxos) + len(newVtxos)
+		totVtxos := len(spendableVtxos) + len(newVtxos)
 
 		err = svc.Vtxos().AddVtxos(ctx, newVtxos)
 		require.NoError(t, err)
-
-		allVtxos, err := svc.Vtxos().GetAllVtxos(ctx)
-		require.NoError(t, err)
-		require.Len(t, allVtxos, totVtxos)
 
 		vtxos, err = svc.Vtxos().GetVtxos(ctx, vtxoKeys)
 		require.NoError(t, err)
@@ -830,8 +815,9 @@ func testVtxoRepository(t *testing.T, svc ports.RepoManager) {
 			require.Equal(t, arkTxid, v.ArkTxid)
 		}
 
-		allVtxos, err = svc.Vtxos().GetAllVtxos(ctx)
+		spendableVtxos, spentVtxos, err = svc.Vtxos().GetAllNonUnrolledVtxos(ctx, "")
 		require.NoError(t, err)
+		allVtxos := append(spendableVtxos, spentVtxos...)
 		require.Len(t, allVtxos, totVtxos)
 
 		spendableVtxos, spentVtxos, err = svc.Vtxos().GetAllNonUnrolledVtxos(ctx, pubkey)
@@ -930,6 +916,21 @@ func testVtxoRepository(t *testing.T, svc ports.RepoManager) {
 		})
 
 		require.Equal(t, expectedOutpoints, children)
+
+		// The set form, which the startup reconciliation reads, must agree with
+		// the single form and ignore batches that do not exist.
+		batched, err := svc.Vtxos().GetSweepableVtxosByCommitmentTxids(
+			ctx, []string{vtxo1.RootCommitmentTxid, randomString(32)},
+		)
+		require.NoError(t, err)
+		sort.Slice(batched, func(i, j int) bool {
+			return batched[i].Txid < batched[j].Txid
+		})
+		require.Equal(t, expectedOutpoints, batched)
+
+		batched, err = svc.Vtxos().GetSweepableVtxosByCommitmentTxids(ctx, nil)
+		require.NoError(t, err)
+		require.Empty(t, batched)
 
 		// Test with non-existent txid
 		children, err = svc.Vtxos().GetSweepableVtxosByCommitmentTxid(ctx, randomString(32))
@@ -1213,8 +1214,11 @@ func testVtxoRepository(t *testing.T, svc ports.RepoManager) {
 			require.NoError(t, err)
 			require.Empty(t, pendingSpentVtxos)
 
-			pendingSpentVtxosByPubkey, err := svc.Vtxos().GetPendingSpentVtxosWithPubKeys(
-				ctx, []string{"aaaa"}, 0, 0,
+			pendingSpentVtxosByPubkey, _, err := svc.Vtxos().GetVtxosWithPubKeys(
+				ctx, domain.VtxoFilter{
+					Pubkeys:     []string{"aaaa"},
+					PendingOnly: true,
+				}, domain.Page{Limit: 100},
 			)
 			require.NoError(t, err)
 			require.Empty(t, pendingSpentVtxosByPubkey)
@@ -1226,14 +1230,20 @@ func testVtxoRepository(t *testing.T, svc ports.RepoManager) {
 			require.NoError(t, err)
 			require.Len(t, pendingSpentVtxos, 3)
 
-			pendingSpentVtxosByPubkey, err = svc.Vtxos().GetPendingSpentVtxosWithPubKeys(
-				ctx, []string{"aaaa"}, 0, 0,
+			pendingSpentVtxosByPubkey, _, err = svc.Vtxos().GetVtxosWithPubKeys(
+				ctx, domain.VtxoFilter{
+					Pubkeys:     []string{"aaaa"},
+					PendingOnly: true,
+				}, domain.Page{Limit: 100},
 			)
 			require.NoError(t, err)
 			require.Len(t, pendingSpentVtxosByPubkey, 2)
 
-			pendingSpentVtxosByPubkey, err = svc.Vtxos().GetPendingSpentVtxosWithPubKeys(
-				ctx, []string{"bbbb"}, 0, 0,
+			pendingSpentVtxosByPubkey, _, err = svc.Vtxos().GetVtxosWithPubKeys(
+				ctx, domain.VtxoFilter{
+					Pubkeys:     []string{"bbbb"},
+					PendingOnly: true,
+				}, domain.Page{Limit: 100},
 			)
 			require.NoError(t, err)
 			require.Len(t, pendingSpentVtxosByPubkey, 1)
@@ -1257,75 +1267,117 @@ func testVtxoRepository(t *testing.T, svc ports.RepoManager) {
 			require.Len(t, pendingSpentVtxos, 1)
 			require.Equal(t, "bbbb", pendingSpentVtxos[0].PubKey)
 
-			pendingSpentVtxosByPubkey, err = svc.Vtxos().GetPendingSpentVtxosWithPubKeys(
-				ctx, []string{"aaaa"}, 0, 0,
+			pendingSpentVtxosByPubkey, _, err = svc.Vtxos().GetVtxosWithPubKeys(
+				ctx, domain.VtxoFilter{
+					Pubkeys:     []string{"aaaa"},
+					PendingOnly: true,
+				}, domain.Page{Limit: 100},
 			)
 			require.NoError(t, err)
 			require.Empty(t, pendingSpentVtxosByPubkey)
 
-			pendingSpentVtxosByPubkey, err = svc.Vtxos().GetPendingSpentVtxosWithPubKeys(
-				ctx, []string{"bbbb"}, 0, 0,
+			pendingSpentVtxosByPubkey, _, err = svc.Vtxos().GetVtxosWithPubKeys(
+				ctx, domain.VtxoFilter{
+					Pubkeys:     []string{"bbbb"},
+					PendingOnly: true,
+				}, domain.Page{Limit: 100},
 			)
 			require.NoError(t, err)
 			require.Len(t, pendingSpentVtxosByPubkey, 1)
 
 			// Test with time range that includes the vtxo
 			currTime := time.Now()
-			pendingSpentVtxosByPubkey, err = svc.Vtxos().GetPendingSpentVtxosWithPubKeys(
-				ctx, []string{"bbbb"}, currTime.Add(-1*time.Hour).UnixMilli(), currTime.Add(1*time.Hour).UnixMilli(),
+			pendingSpentVtxosByPubkey, _, err = svc.Vtxos().GetVtxosWithPubKeys(
+				ctx, domain.VtxoFilter{
+					Pubkeys:     []string{"bbbb"},
+					PendingOnly: true,
+					After:       currTime.Add(-1 * time.Hour).UnixMilli(),
+					Before:      currTime.Add(1 * time.Hour).UnixMilli(),
+				}, domain.Page{Limit: 100},
 			)
 			require.NoError(t, err)
 			require.Len(t, pendingSpentVtxosByPubkey, 1)
 
 			// Test with unbounded after time
-			pendingSpentVtxosByPubkey, err = svc.Vtxos().GetPendingSpentVtxosWithPubKeys(
-				ctx, []string{"bbbb"}, 0, currTime.Add(1*time.Hour).UnixMilli(),
+			pendingSpentVtxosByPubkey, _, err = svc.Vtxos().GetVtxosWithPubKeys(
+				ctx, domain.VtxoFilter{
+					Pubkeys:     []string{"bbbb"},
+					PendingOnly: true,
+					Before:      currTime.Add(1 * time.Hour).UnixMilli(),
+				}, domain.Page{Limit: 100},
 			)
 			require.NoError(t, err)
 			require.Len(t, pendingSpentVtxosByPubkey, 1)
 
 			// Test with unbounded before time
-			pendingSpentVtxosByPubkey, err = svc.Vtxos().GetPendingSpentVtxosWithPubKeys(
-				ctx, []string{"bbbb"}, currTime.Add(-1*time.Hour).UnixMilli(), 0,
+			pendingSpentVtxosByPubkey, _, err = svc.Vtxos().GetVtxosWithPubKeys(
+				ctx, domain.VtxoFilter{
+					Pubkeys:     []string{"bbbb"},
+					PendingOnly: true,
+					After:       currTime.Add(-1 * time.Hour).UnixMilli(),
+				}, domain.Page{Limit: 100},
 			)
 			require.NoError(t, err)
 			require.Len(t, pendingSpentVtxosByPubkey, 1)
 
 			// Test with time range that excludes the vtxo
-			pendingSpentVtxosByPubkey, err = svc.Vtxos().GetPendingSpentVtxosWithPubKeys(
-				ctx, []string{"bbbb"}, currTime.Add(-2*time.Hour).UnixMilli(), currTime.Add(-1*time.Hour).UnixMilli(),
+			pendingSpentVtxosByPubkey, _, err = svc.Vtxos().GetVtxosWithPubKeys(
+				ctx, domain.VtxoFilter{
+					Pubkeys:     []string{"bbbb"},
+					PendingOnly: true,
+					After:       currTime.Add(-2 * time.Hour).UnixMilli(),
+					Before:      currTime.Add(-1 * time.Hour).UnixMilli(),
+				}, domain.Page{Limit: 100},
 			)
 			require.NoError(t, err)
 			require.Empty(t, pendingSpentVtxosByPubkey)
 
 			// TODO: move to "invalid" sub-test
 			// Test with invalid time range where after is greater than before
-			pendingSpentVtxosByPubkey, err = svc.Vtxos().GetPendingSpentVtxosWithPubKeys(
-				ctx, []string{"bbbb"}, now.UnixMilli()+1000, now.UnixMilli(),
+			pendingSpentVtxosByPubkey, _, err = svc.Vtxos().GetVtxosWithPubKeys(
+				ctx, domain.VtxoFilter{
+					Pubkeys:     []string{"bbbb"},
+					PendingOnly: true,
+					After:       now.UnixMilli() + 1000,
+					Before:      now.UnixMilli(),
+				}, domain.Page{Limit: 100},
 			)
 			require.Error(t, err)
 			require.Equal(t, "before must be greater than after", err.Error())
 			require.Empty(t, pendingSpentVtxosByPubkey)
 
 			// Test with invalid time range where after is equal to before
-			pendingSpentVtxosByPubkey, err = svc.Vtxos().GetPendingSpentVtxosWithPubKeys(
-				ctx, []string{"bbbb"}, now.UnixMilli(), now.UnixMilli(),
+			pendingSpentVtxosByPubkey, _, err = svc.Vtxos().GetVtxosWithPubKeys(
+				ctx, domain.VtxoFilter{
+					Pubkeys:     []string{"bbbb"},
+					PendingOnly: true,
+					After:       now.UnixMilli(),
+					Before:      now.UnixMilli(),
+				}, domain.Page{Limit: 100},
 			)
 			require.Error(t, err)
 			require.Equal(t, "before must be greater than after", err.Error())
 			require.Empty(t, pendingSpentVtxosByPubkey)
 
 			// Test with negative time after value
-			pendingSpentVtxosByPubkey, err = svc.Vtxos().GetPendingSpentVtxosWithPubKeys(
-				ctx, []string{"bbbb"}, -1000, 0,
+			pendingSpentVtxosByPubkey, _, err = svc.Vtxos().GetVtxosWithPubKeys(
+				ctx, domain.VtxoFilter{
+					Pubkeys:     []string{"bbbb"},
+					PendingOnly: true,
+					After:       -1000,
+				}, domain.Page{Limit: 100},
 			)
 			require.Error(t, err)
 			require.Equal(t, "after and before must be greater than or equal to 0", err.Error())
 			require.Empty(t, pendingSpentVtxosByPubkey)
 
 			// Test with negative time before value
-			pendingSpentVtxosByPubkey, err = svc.Vtxos().GetPendingSpentVtxosWithPubKeys(
-				ctx, []string{"bbbb"}, 0, -1000,
+			pendingSpentVtxosByPubkey, _, err = svc.Vtxos().GetVtxosWithPubKeys(
+				ctx, domain.VtxoFilter{
+					Pubkeys:     []string{"bbbb"},
+					PendingOnly: true,
+					Before:      -1000,
+				}, domain.Page{Limit: 100},
 			)
 			require.Error(t, err)
 			require.Equal(t, "after and before must be greater than or equal to 0", err.Error())
@@ -1334,8 +1386,13 @@ func testVtxoRepository(t *testing.T, svc ports.RepoManager) {
 			// Test with future time range
 			futureStart := time.Now().Add(24 * time.Hour).UnixMilli()
 			futureEnd := time.Now().Add(25 * time.Hour).UnixMilli()
-			pendingSpentVtxosByPubkey, err = svc.Vtxos().GetPendingSpentVtxosWithPubKeys(
-				ctx, []string{"bbbb"}, futureStart, futureEnd,
+			pendingSpentVtxosByPubkey, _, err = svc.Vtxos().GetVtxosWithPubKeys(
+				ctx, domain.VtxoFilter{
+					Pubkeys:     []string{"bbbb"},
+					PendingOnly: true,
+					After:       futureStart,
+					Before:      futureEnd,
+				}, domain.Page{Limit: 100},
 			)
 			require.NoError(t, err)
 			require.Empty(t, pendingSpentVtxosByPubkey)
@@ -1359,8 +1416,11 @@ func testVtxoRepository(t *testing.T, svc ports.RepoManager) {
 			require.NoError(t, err)
 			require.Empty(t, pendingSpentVtxos)
 
-			pendingSpentVtxosByPubkey, err = svc.Vtxos().GetPendingSpentVtxosWithPubKeys(
-				ctx, []string{"bbbb"}, 0, 0,
+			pendingSpentVtxosByPubkey, _, err = svc.Vtxos().GetVtxosWithPubKeys(
+				ctx, domain.VtxoFilter{
+					Pubkeys:     []string{"bbbb"},
+					PendingOnly: true,
+				}, domain.Page{Limit: 100},
 			)
 			require.NoError(t, err)
 			require.Empty(t, pendingSpentVtxosByPubkey)
@@ -1612,6 +1672,546 @@ func testVtxoRepository(t *testing.T, svc ports.RepoManager) {
 		require.Equal(t, uint32(1), vtxoByOutpoint[chainedVtxo1.Outpoint.String()].Depth)
 		require.Equal(t, uint32(2), vtxoByOutpoint[chainedVtxo2.Outpoint.String()].Depth)
 		require.Equal(t, uint32(100), vtxoByOutpoint[deepVtxo.Outpoint.String()].Depth)
+	})
+}
+
+func testUtxoRepository(t *testing.T, svc ports.RepoManager) {
+	t.Run("test_utxo_repository", func(t *testing.T) {
+		ctx := t.Context()
+		repo := svc.CosignedUtxos()
+
+		newUtxo := func(txid string, vout uint32, amount uint64) domain.Utxo {
+			return domain.Utxo{
+				Outpoint:  domain.Outpoint{Txid: txid, VOut: vout},
+				Amount:    amount,
+				PubKey:    pubkey,
+				Spend:     domain.UtxoSpend{Txid: randomString(32)},
+				CreatedAt: time.Now().Unix(),
+			}
+		}
+		utxoOutpoints := func(utxos []domain.Utxo) []domain.Outpoint {
+			outpoints := make([]domain.Outpoint, 0, len(utxos))
+			for _, u := range utxos {
+				outpoints = append(outpoints, u.Outpoint)
+			}
+			return outpoints
+		}
+		findUtxo := func(utxos []domain.Utxo, outpoint domain.Outpoint) *domain.Utxo {
+			for i := range utxos {
+				if utxos[i].Outpoint == outpoint {
+					return &utxos[i]
+				}
+			}
+			return nil
+		}
+		requireSameUtxo := func(t *testing.T, want, got domain.Utxo) {
+			require.Equal(t, want.Outpoint, got.Outpoint)
+			require.Equal(t, want.Amount, got.Amount)
+			require.Equal(t, want.PubKey, got.PubKey)
+			require.Equal(t, want.CreatedAt, got.CreatedAt)
+			require.Equal(t, want.Spend.Txid, got.Spend.Txid)
+		}
+
+		// Two outputs of the same tx, so that backends matching on txid only
+		// (sqlite) are checked to drop the sibling vout.
+		fundingTxid := randomString(32)
+		utxos := []domain.Utxo{
+			newUtxo(fundingTxid, 0, 1000),
+			newUtxo(fundingTxid, 1, 2000),
+		}
+		outpoints := []domain.Outpoint{utxos[0].Outpoint, utxos[1].Outpoint}
+
+		t.Run("add and get utxos", func(t *testing.T) {
+			got, err := repo.GetUtxos(ctx, outpoints)
+			require.NoError(t, err)
+			require.Empty(t, got)
+
+			err = repo.AddUtxos(ctx, utxos, "")
+			require.NoError(t, err)
+
+			got, err = repo.GetUtxos(ctx, outpoints)
+			require.NoError(t, err)
+			require.Len(t, got, 2)
+			for _, want := range utxos {
+				found := findUtxo(got, want.Outpoint)
+				require.NotNil(t, found)
+				requireSameUtxo(t, want, *found)
+				require.False(t, found.Spend.IsConfirmed())
+			}
+
+			// A batch with a duplicate is rejected as a whole.
+			fresh := newUtxo(randomString(32), 0, 3000)
+			err = repo.AddUtxos(ctx, []domain.Utxo{fresh, utxos[1]}, "")
+			require.Error(t, err)
+			got, err = repo.GetUtxos(ctx, []domain.Outpoint{fresh.Outpoint})
+			require.NoError(t, err)
+			require.Empty(t, got)
+		})
+
+		t.Run("add get and confirm unrolled vtxos", func(t *testing.T) {
+			// A utxo that points to a vtxo carries no pubkey and amount, they are
+			// resolved from the vtxo record.
+			newPointer := func(outpoint domain.Outpoint) domain.Utxo {
+				return domain.Utxo{
+					Outpoint:  outpoint,
+					Spend:     domain.UtxoSpend{Txid: randomString(32)},
+					CreatedAt: time.Now().Unix(),
+				}
+			}
+
+			commitmentTxid := randomString(32)
+			vtxo := domain.Vtxo{
+				Outpoint:           domain.Outpoint{Txid: randomString(32), VOut: 0},
+				PubKey:             pubkey,
+				Amount:             6000,
+				RootCommitmentTxid: commitmentTxid,
+				CommitmentTxids:    []string{commitmentTxid},
+				ExpiresAt:          time.Now().Add(time.Hour).Unix(),
+				CreatedAt:          time.Now().Unix(),
+			}
+			err := svc.Vtxos().AddVtxos(ctx, []domain.Vtxo{vtxo})
+			require.NoError(t, err)
+
+			// A pointer to a vtxo that is not unrolled is rejected.
+			pointer := newPointer(vtxo.Outpoint)
+			err = repo.AddUtxos(ctx, []domain.Utxo{pointer}, "")
+			require.Error(t, err)
+
+			// A pointer to an outpoint that is not a vtxo at all is rejected.
+			err = repo.AddUtxos(ctx, []domain.Utxo{
+				newPointer(domain.Outpoint{Txid: randomString(32), VOut: 0}),
+			}, "")
+			require.Error(t, err)
+
+			// A utxo with its own pubkey and amount must not duplicate a vtxo.
+			duplicate := newUtxo(vtxo.Txid, vtxo.VOut, vtxo.Amount)
+			err = repo.AddUtxos(ctx, []domain.Utxo{duplicate}, "")
+			require.Error(t, err)
+
+			got, err := repo.GetUtxos(ctx, []domain.Outpoint{vtxo.Outpoint})
+			require.NoError(t, err)
+			require.Empty(t, got)
+
+			err = svc.Vtxos().UnrollVtxos(ctx, []domain.Outpoint{vtxo.Outpoint})
+			require.NoError(t, err)
+
+			// Still not allowed to duplicate the vtxo once unrolled.
+			err = repo.AddUtxos(ctx, []domain.Utxo{duplicate}, "")
+			require.Error(t, err)
+
+			// A pointer to the unrolled vtxo is accepted and resolved from the vtxo.
+			err = repo.AddUtxos(ctx, []domain.Utxo{pointer}, "")
+			require.NoError(t, err)
+
+			got, err = repo.GetUtxos(ctx, []domain.Outpoint{vtxo.Outpoint})
+			require.NoError(t, err)
+			require.Len(t, got, 1)
+			require.Equal(t, vtxo.Outpoint, got[0].Outpoint)
+			require.Equal(t, vtxo.PubKey, got[0].PubKey)
+			require.Equal(t, vtxo.Amount, got[0].Amount)
+			require.Equal(t, pointer.CreatedAt, got[0].CreatedAt)
+			require.Equal(t, pointer.Spend.Txid, got[0].Spend.Txid)
+			require.False(t, got[0].Spend.IsConfirmed())
+
+			// It is returned as an unrolled vtxo while unconfirmed.
+			cosigned, boarding, unrolled, err := repo.GetUnconfirmedUtxos(ctx)
+			require.NoError(t, err)
+			require.Nil(t, findUtxo(cosigned, vtxo.Outpoint))
+			require.Nil(t, findUtxo(boarding, vtxo.Outpoint))
+			found := findUtxo(unrolled, vtxo.Outpoint)
+			require.NotNil(t, found)
+			require.Equal(t, vtxo.PubKey, found.PubKey)
+			require.Equal(t, vtxo.Amount, found.Amount)
+
+			// Adding twice the same pointer is rejected.
+			err = repo.AddUtxos(ctx, []domain.Utxo{pointer}, "")
+			require.Error(t, err)
+
+			// Confirming a pointer works as for any other utxo.
+			pointer.Spend.ConfirmedAtTime = time.Now().Unix()
+			pointer.Spend.ConfirmedAtHeight = 200
+			err = repo.UpdateUtxos(ctx, []domain.Utxo{pointer})
+			require.NoError(t, err)
+
+			got, err = repo.GetUtxos(ctx, []domain.Outpoint{vtxo.Outpoint})
+			require.NoError(t, err)
+			require.Len(t, got, 1)
+			require.True(t, got[0].Spend.IsConfirmed())
+			require.Equal(t, pointer.Spend.ConfirmedAtTime, got[0].Spend.ConfirmedAtTime)
+			require.Equal(t, pointer.Spend.ConfirmedAtHeight, got[0].Spend.ConfirmedAtHeight)
+			require.Equal(t, vtxo.PubKey, got[0].PubKey)
+			require.Equal(t, vtxo.Amount, got[0].Amount)
+
+			_, _, unrolled, err = repo.GetUnconfirmedUtxos(ctx)
+			require.NoError(t, err)
+			require.Nil(t, findUtxo(unrolled, vtxo.Outpoint))
+
+			// The vtxo record is untouched by the utxo lifecycle.
+			vtxos, err := svc.Vtxos().GetVtxos(ctx, []domain.Outpoint{vtxo.Outpoint})
+			require.NoError(t, err)
+			require.Len(t, vtxos, 1)
+			require.True(t, vtxos[0].Unrolled)
+			require.False(t, vtxos[0].Spent)
+			require.Equal(t, vtxo.Amount, vtxos[0].Amount)
+		})
+
+		// Unrolling a vtxo already spent offchain or settled records the spend in the utxo
+		// table in the same transaction, so the tx that will spend it onchain is tracked right
+		// away. Nothing is recorded for a vtxo that is not spent, or settled without a forfeit
+		// tx, since no tx of ours will ever spend it.
+		t.Run("unrolling spent vtxos adds pointers", func(t *testing.T) {
+			commitmentTxid := randomString(32)
+			newVtxo := func(amount uint64) domain.Vtxo {
+				return domain.Vtxo{
+					Outpoint:           domain.Outpoint{Txid: randomString(32), VOut: 0},
+					PubKey:             pubkey,
+					Amount:             amount,
+					RootCommitmentTxid: commitmentTxid,
+					CommitmentTxids:    []string{commitmentTxid},
+					ExpiresAt:          time.Now().Add(time.Hour).Unix(),
+					CreatedAt:          time.Now().Unix(),
+				}
+			}
+			checkpointTxid, forfeitTxid := randomString(32), randomString(32)
+			tests := []struct {
+				name string
+				vtxo domain.Vtxo
+				// spentBy is the tx expected to be tracked as spending the vtxo, none if empty.
+				spentBy string
+			}{
+				{name: "spent offchain", vtxo: newVtxo(1000), spentBy: checkpointTxid},
+				{name: "settled with forfeit", vtxo: newVtxo(2000), spentBy: forfeitTxid},
+				{name: "settled without forfeit", vtxo: newVtxo(3000)},
+				{name: "not spent", vtxo: newVtxo(4000)},
+			}
+			all := make([]domain.Vtxo, 0, len(tests))
+			for _, tt := range tests {
+				all = append(all, tt.vtxo)
+			}
+			require.NoError(t, svc.Vtxos().AddVtxos(ctx, all))
+			require.NoError(t, svc.Vtxos().SpendVtxos(
+				ctx, map[domain.Outpoint]string{tests[0].vtxo.Outpoint: checkpointTxid},
+				randomString(32),
+			))
+			require.NoError(t, svc.Vtxos().SettleVtxos(
+				ctx, map[domain.Outpoint]string{
+					tests[1].vtxo.Outpoint: forfeitTxid, tests[2].vtxo.Outpoint: "",
+				},
+				randomString(32),
+			))
+
+			before := time.Now().Unix()
+			require.NoError(t, svc.Vtxos().UnrollVtxos(ctx, outpointsOf(all)))
+
+			for _, tt := range tests {
+				t.Run(tt.name, func(t *testing.T) {
+					got, err := repo.GetUtxos(ctx, []domain.Outpoint{tt.vtxo.Outpoint})
+					require.NoError(t, err)
+					if tt.spentBy == "" {
+						require.Empty(t, got)
+						return
+					}
+					require.Len(t, got, 1)
+					require.Equal(t, tt.vtxo.PubKey, got[0].PubKey)
+					require.Equal(t, tt.vtxo.Amount, got[0].Amount)
+					require.Equal(t, tt.spentBy, got[0].Spend.Txid)
+					require.False(t, got[0].Spend.IsConfirmed())
+					require.GreaterOrEqual(t, got[0].CreatedAt, before)
+
+					cosigned, boarding, unrolled, err := repo.GetUnconfirmedUtxos(ctx)
+					require.NoError(t, err)
+					require.NotNil(t, findUtxo(unrolled, tt.vtxo.Outpoint))
+					require.Nil(t, findUtxo(cosigned, tt.vtxo.Outpoint))
+					require.Nil(t, findUtxo(boarding, tt.vtxo.Outpoint))
+				})
+			}
+
+			// Unrolling again is a no-op: the pointers are not duplicated.
+			require.NoError(t, svc.Vtxos().UnrollVtxos(ctx, outpointsOf(all)))
+			got, err := repo.GetUtxos(ctx, outpointsOf(all))
+			require.NoError(t, err)
+			require.Len(t, got, 2)
+
+			// Every vtxo is unrolled, whether a pointer was added for it or not.
+			vtxos, err := svc.Vtxos().GetVtxos(ctx, outpointsOf(all))
+			require.NoError(t, err)
+			require.Len(t, vtxos, len(all))
+			for _, v := range vtxos {
+				require.True(t, v.Unrolled)
+			}
+		})
+
+		// The utxos of a cosigned tx are recorded along with the tx, once per tx: a second
+		// batch spent by the same tx is rejected as a whole. Boarding utxos come with no tx,
+		// since the round already keeps the commitment tx, and are not subject to it.
+		t.Run("add utxos with spending tx", func(t *testing.T) {
+			spendTxid := randomString(32)
+			cosigned := []domain.Utxo{
+				newUtxo(randomString(32), 0, 1000), newUtxo(randomString(32), 0, 2000),
+			}
+			for i := range cosigned {
+				cosigned[i].Spend.Txid = spendTxid
+			}
+
+			// Nothing before it's added.
+			txs, err := repo.GetOnchainTxs(ctx, []string{spendTxid})
+			require.NoError(t, err)
+			require.Empty(t, txs)
+
+			err = repo.AddUtxos(ctx, cosigned, "spending tx")
+			require.NoError(t, err)
+
+			got, err := repo.GetUtxos(ctx, utxoOutpoints(cosigned))
+			require.NoError(t, err)
+			require.Len(t, got, 2)
+
+			// The tx is recorded as given and read back by the spending txid; unknown txids
+			// are ignored.
+			txs, err = repo.GetOnchainTxs(ctx, []string{spendTxid})
+			require.NoError(t, err)
+			require.Equal(t, []string{"spending tx"}, txs)
+			txs, err = repo.GetOnchainTxs(ctx, []string{randomString(32), spendTxid})
+			require.NoError(t, err)
+			require.Equal(t, []string{"spending tx"}, txs)
+			txs, err = repo.GetOnchainTxs(ctx, nil)
+			require.NoError(t, err)
+			require.Empty(t, txs)
+
+			more := newUtxo(randomString(32), 0, 3000)
+			more.Spend.Txid = spendTxid
+			err = repo.AddUtxos(ctx, []domain.Utxo{more}, "spending tx")
+			require.Error(t, err)
+			got, err = repo.GetUtxos(ctx, []domain.Outpoint{more.Outpoint})
+			require.NoError(t, err)
+			require.Empty(t, got)
+
+			// Without a tx, more utxos spent by the same tx can be added.
+			boarding := []domain.Utxo{
+				newUtxo(randomString(32), 0, 4000), newUtxo(randomString(32), 0, 5000),
+			}
+			commitmentTxid := randomString(32)
+			for i := range boarding {
+				boarding[i].Spend.Txid = commitmentTxid
+			}
+			require.NoError(t, repo.AddUtxos(ctx, boarding[:1], ""))
+			require.NoError(t, repo.AddUtxos(ctx, boarding[1:], ""))
+			txs, err = repo.GetOnchainTxs(ctx, []string{commitmentTxid})
+			require.NoError(t, err)
+			require.Empty(t, txs)
+
+			// Unconfirmed utxos are split by the kind of their spending tx: the ones recorded
+			// along with it are cosigned, the ones without it that are not vtxos are boarding.
+			cosignedUnconfirmed, boardingUnconfirmed, unrolledUnconfirmed, err :=
+				repo.GetUnconfirmedUtxos(ctx)
+			require.NoError(t, err)
+			for _, utxo := range cosigned {
+				require.NotNil(t, findUtxo(cosignedUnconfirmed, utxo.Outpoint))
+				require.Nil(t, findUtxo(boardingUnconfirmed, utxo.Outpoint))
+				require.Nil(t, findUtxo(unrolledUnconfirmed, utxo.Outpoint))
+			}
+			for _, utxo := range boarding {
+				require.NotNil(t, findUtxo(boardingUnconfirmed, utxo.Outpoint))
+				require.Nil(t, findUtxo(cosignedUnconfirmed, utxo.Outpoint))
+				require.Nil(t, findUtxo(unrolledUnconfirmed, utxo.Outpoint))
+			}
+
+			// Several cosigned txs are read back together.
+			otherTxid := randomString(32)
+			other := newUtxo(randomString(32), 0, 6000)
+			other.Spend.Txid = otherTxid
+			require.NoError(t, repo.AddUtxos(ctx, []domain.Utxo{other}, "other spending tx"))
+			txs, err = repo.GetOnchainTxs(ctx, []string{spendTxid, otherTxid})
+			require.NoError(t, err)
+			require.ElementsMatch(t, []string{"spending tx", "other spending tx"}, txs)
+
+			// Nothing to add is a no-op.
+			require.NoError(t, repo.AddUtxos(ctx, nil, "spending tx"))
+		})
+
+		t.Run("get unconfirmed utxos and update", func(t *testing.T) {
+			utxo := newUtxo(randomString(32), 0, 4000)
+
+			err := repo.AddUtxos(ctx, []domain.Utxo{utxo}, "")
+			require.NoError(t, err)
+
+			// A utxo is always added unconfirmed.
+			_, unconfirmed, _, err := repo.GetUnconfirmedUtxos(ctx)
+			require.NoError(t, err)
+			found := findUtxo(unconfirmed, utxo.Outpoint)
+			require.NotNil(t, found)
+			require.False(t, found.Spend.IsConfirmed())
+
+			// It is also returned among the unconfirmed utxos spent by its tx, and only those.
+			spent, err := repo.GetUnconfirmedUtxosWithSpendingTxid(ctx, utxo.Spend.Txid)
+			require.NoError(t, err)
+			require.Len(t, spent, 1)
+			requireSameUtxo(t, utxo, spent[0])
+			spent, err = repo.GetUnconfirmedUtxosWithSpendingTxid(ctx, randomString(32))
+			require.NoError(t, err)
+			require.Empty(t, spent)
+
+			// Missing confirmation info is rejected.
+			err = repo.UpdateUtxos(ctx, []domain.Utxo{utxo})
+			require.Error(t, err)
+
+			// Updating an unknown utxo is rejected.
+			unknown := newUtxo(randomString(32), 0, 5000)
+			unknown.Spend.ConfirmedAtTime = time.Now().Unix()
+			unknown.Spend.ConfirmedAtHeight = 100
+			err = repo.UpdateUtxos(ctx, []domain.Utxo{unknown})
+			require.Error(t, err)
+
+			confirmedAtTime := time.Now().Unix()
+			confirmedAtHeight := uint64(100)
+			utxo.Spend.ConfirmedAtTime = confirmedAtTime
+			utxo.Spend.ConfirmedAtHeight = confirmedAtHeight
+			err = repo.UpdateUtxos(ctx, []domain.Utxo{utxo})
+			require.NoError(t, err)
+
+			got, err := repo.GetUtxos(ctx, []domain.Outpoint{utxo.Outpoint})
+			require.NoError(t, err)
+			require.Len(t, got, 1)
+			requireSameUtxo(t, utxo, got[0])
+			require.True(t, got[0].Spend.IsConfirmed())
+			require.Equal(t, confirmedAtTime, got[0].Spend.ConfirmedAtTime)
+			require.Equal(t, confirmedAtHeight, got[0].Spend.ConfirmedAtHeight)
+
+			// Once confirmed, the utxo is not returned as unconfirmed anymore.
+			_, unconfirmed, _, err = repo.GetUnconfirmedUtxos(ctx)
+			require.NoError(t, err)
+			require.Nil(t, findUtxo(unconfirmed, utxo.Outpoint))
+			spent, err = repo.GetUnconfirmedUtxosWithSpendingTxid(ctx, utxo.Spend.Txid)
+			require.NoError(t, err)
+			require.Empty(t, spent)
+
+			// Updating twice the same utxo is rejected and the record is unchanged.
+			utxo.Spend.ConfirmedAtTime = confirmedAtTime + 600
+			utxo.Spend.ConfirmedAtHeight = confirmedAtHeight + 1
+			err = repo.UpdateUtxos(ctx, []domain.Utxo{utxo})
+			require.Error(t, err)
+
+			got, err = repo.GetUtxos(ctx, []domain.Outpoint{utxo.Outpoint})
+			require.NoError(t, err)
+			require.Len(t, got, 1)
+			require.Equal(t, confirmedAtTime, got[0].Spend.ConfirmedAtTime)
+			require.Equal(t, confirmedAtHeight, got[0].Spend.ConfirmedAtHeight)
+		})
+
+		t.Run("get utxos with pubkeys page", func(t *testing.T) {
+			// Three utxos of one pubkey with distinct creation times, one of another, and a
+			// pointer to an unrolled vtxo of a third: its pubkey is resolved from the vtxo.
+			pk1, pk2 := randomString(32), randomString(32)
+			now := time.Now().Unix()
+			owned := []domain.Utxo{
+				newUtxo(randomString(32), 0, 1000), newUtxo(randomString(32), 0, 2000),
+				newUtxo(randomString(32), 0, 3000),
+			}
+			for i := range owned {
+				owned[i].PubKey = pk1
+				owned[i].CreatedAt = now - int64(i)*60
+			}
+			other := newUtxo(randomString(32), 0, 4000)
+			other.PubKey = pk2
+
+			commitmentTxid := randomString(32)
+			vtxo := domain.Vtxo{
+				Outpoint:           domain.Outpoint{Txid: randomString(32), VOut: 0},
+				PubKey:             randomString(32),
+				Amount:             5000,
+				RootCommitmentTxid: commitmentTxid,
+				CommitmentTxids:    []string{commitmentTxid},
+				ExpiresAt:          now + 3600,
+				CreatedAt:          now,
+			}
+			require.NoError(t, svc.Vtxos().AddVtxos(ctx, []domain.Vtxo{vtxo}))
+			require.NoError(t, svc.Vtxos().UnrollVtxos(ctx, []domain.Outpoint{vtxo.Outpoint}))
+			pointer := domain.Utxo{
+				Outpoint:  vtxo.Outpoint,
+				Spend:     domain.UtxoSpend{Txid: randomString(32)},
+				CreatedAt: now,
+			}
+
+			err := repo.AddUtxos(ctx, append(append(owned, other), pointer), "")
+			require.NoError(t, err)
+
+			t.Run("unknown pubkey", func(t *testing.T) {
+				got, total, err := repo.GetUtxosWithPubKeys(
+					ctx, []string{randomString(32)}, domain.Page{Limit: 10},
+				)
+				require.NoError(t, err)
+				require.Empty(t, got)
+				require.Zero(t, total)
+			})
+
+			t.Run("one pubkey", func(t *testing.T) {
+				got, total, err := repo.GetUtxosWithPubKeys(
+					ctx, []string{pk1}, domain.Page{Limit: 10},
+				)
+				require.NoError(t, err)
+				require.Equal(t, int32(len(owned)), total)
+				require.ElementsMatch(t, utxoOutpoints(owned), utxoOutpoints(got))
+				// Most recent first.
+				for i := 1; i < len(got); i++ {
+					require.GreaterOrEqual(t, got[i-1].CreatedAt, got[i].CreatedAt)
+				}
+				for _, u := range got {
+					require.Equal(t, pk1, u.PubKey)
+					require.False(t, u.Spend.IsConfirmed())
+				}
+			})
+
+			t.Run("many pubkeys", func(t *testing.T) {
+				got, total, err := repo.GetUtxosWithPubKeys(
+					ctx, []string{pk1, pk2, vtxo.PubKey}, domain.Page{Limit: 10},
+				)
+				require.NoError(t, err)
+				require.Equal(t, int32(len(owned)+2), total)
+				require.ElementsMatch(
+					t, utxoOutpoints(append(append(owned, other), pointer)), utxoOutpoints(got),
+				)
+			})
+
+			t.Run("pointer to unrolled vtxo is found by the vtxo pubkey", func(t *testing.T) {
+				got, total, err := repo.GetUtxosWithPubKeys(
+					ctx, []string{vtxo.PubKey}, domain.Page{Limit: 10},
+				)
+				require.NoError(t, err)
+				require.Equal(t, int32(1), total)
+				require.Len(t, got, 1)
+				require.Equal(t, vtxo.Outpoint, got[0].Outpoint)
+				require.Equal(t, vtxo.PubKey, got[0].PubKey)
+				require.Equal(t, vtxo.Amount, got[0].Amount)
+				require.Equal(t, pointer.Spend.Txid, got[0].Spend.Txid)
+			})
+
+			t.Run("paging", func(t *testing.T) {
+				// A zero limit reads the whole set, in the same order, with the same total.
+				all, total, err := repo.GetUtxosWithPubKeys(ctx, []string{pk1}, domain.Page{})
+				require.NoError(t, err)
+				require.Equal(t, int32(len(owned)), total)
+				require.Len(t, all, len(owned))
+
+				walked := make([]domain.Outpoint, 0, total)
+				for offset := int32(0); offset < total; offset++ {
+					page, pageTotal, err := repo.GetUtxosWithPubKeys(
+						ctx, []string{pk1}, domain.Page{Limit: 1, Offset: offset},
+					)
+					require.NoError(t, err)
+					require.Equal(t, total, pageTotal)
+					require.Len(t, page, 1)
+					walked = append(walked, page[0].Outpoint)
+				}
+				require.Equal(t, utxoOutpoints(all), walked)
+
+				// An out of range page still reports the total.
+				page, pastTotal, err := repo.GetUtxosWithPubKeys(
+					ctx, []string{pk1}, domain.Page{Limit: 10, Offset: total},
+				)
+				require.NoError(t, err)
+				require.Empty(t, page)
+				require.Equal(t, total, pastTotal)
+			})
+		})
 	})
 }
 
@@ -3213,25 +3813,383 @@ func testCreateRootMarkersForEmptyVtxos(t *testing.T, svc ports.RepoManager) {
 		err := svc.Vtxos().AddVtxos(ctx, vtxosToAdd)
 		require.NoError(t, err)
 
-		// Single pubkey should return 1 vtxo.
-		got, err := svc.Vtxos().GetAllVtxosWithPubKeys(ctx, []string{pk1}, 0, 0)
-		require.NoError(t, err)
+		byPubkeys := func(pubkeys ...string) []domain.Vtxo {
+			got, total, err := svc.Vtxos().GetVtxosWithPubKeys(
+				ctx, domain.VtxoFilter{Pubkeys: pubkeys}, domain.Page{Limit: 100},
+			)
+			require.NoError(t, err)
+			require.Equal(t, int32(len(got)), total)
+			return got
+		}
+
+		got := byPubkeys(pk1)
 		require.Len(t, got, 1)
 		require.Equal(t, pk1, got[0].PubKey)
 
-		got, err = svc.Vtxos().GetAllVtxosWithPubKeys(ctx, []string{pk2}, 0, 0)
-		require.NoError(t, err)
+		got = byPubkeys(pk2)
 		require.Len(t, got, 1)
 		require.Equal(t, pk2, got[0].PubKey)
 
-		// Multiple pubkeys should return vtxos for both.
-		got, err = svc.Vtxos().GetAllVtxosWithPubKeys(ctx, []string{pk1, pk2}, 0, 0)
-		require.NoError(t, err)
+		got = byPubkeys(pk1, pk2)
 		require.Len(t, got, 2)
 
 		gotPubkeys := map[string]bool{got[0].PubKey: true, got[1].PubKey: true}
 		require.True(t, gotPubkeys[pk1], "expected vtxo with pubkey pk1")
 		require.True(t, gotPubkeys[pk2], "expected vtxo with pubkey pk2")
+	})
+}
+
+func testGetVtxosBatch(t *testing.T, svc ports.RepoManager) {
+	t.Run("test_get_vtxos_batch", func(t *testing.T) {
+		ctx := t.Context()
+		const count = 1000
+
+		pk := randomString(32)
+		cmtTxid := randomString(32)
+		vtxos := make([]domain.Vtxo, 0, count)
+		for i := range count {
+			vtxos = append(vtxos, domain.Vtxo{
+				Outpoint:           domain.Outpoint{Txid: randomString(32), VOut: uint32(i % 4)},
+				PubKey:             pk,
+				Amount:             1000,
+				ExpiresAt:          time.Now().Add(time.Hour).Unix(),
+				RootCommitmentTxid: cmtTxid,
+				CommitmentTxids:    []string{cmtTxid},
+			})
+		}
+		require.NoError(t, svc.Vtxos().AddVtxos(ctx, vtxos))
+
+		outpoints := outpointsOf(vtxos)
+		got, err := svc.Vtxos().GetVtxos(ctx, outpoints)
+		require.NoError(t, err)
+		require.ElementsMatch(t, outpoints, outpointsOf(got))
+
+		withMiss := append(
+			[]domain.Outpoint{{Txid: randomString(32), VOut: 0}}, outpoints[:10]...,
+		)
+		got, err = svc.Vtxos().GetVtxos(ctx, withMiss)
+		require.NoError(t, err)
+		require.ElementsMatch(t, outpoints[:10], outpointsOf(got))
+
+		// Sibling vouts of a requested txid must not leak in.
+		txid := randomString(32)
+		siblings := []domain.Vtxo{vtxos[0], vtxos[0]}
+		siblings[0].Outpoint = domain.Outpoint{Txid: txid, VOut: 0}
+		siblings[1].Outpoint = domain.Outpoint{Txid: txid, VOut: 1}
+		require.NoError(t, svc.Vtxos().AddVtxos(ctx, siblings))
+		got, err = svc.Vtxos().GetVtxos(ctx, []domain.Outpoint{siblings[1].Outpoint})
+		require.NoError(t, err)
+		require.Equal(t, []domain.Outpoint{siblings[1].Outpoint}, outpointsOf(got))
+	})
+}
+
+// For every filter mode the paged query must select exactly what matchesFilter
+// selects, and paging must partition that set without gaps or repeats.
+func testVtxosWithPubKeysPage(t *testing.T, svc ports.RepoManager) {
+	t.Run("test_get_vtxos_with_pubkeys_page", func(t *testing.T) {
+		ctx := t.Context()
+		pk := randomString(32)
+		now := time.Now().Unix()
+		seeded := seedFilterVtxos(t, svc, pk, now)
+
+		all, err := svc.Vtxos().GetVtxos(ctx, outpointsOf(seeded))
+		require.NoError(t, err)
+		require.Len(t, all, len(seeded))
+
+		modes := []struct {
+			name   string
+			filter domain.VtxoFilter
+		}{
+			{"no filter", domain.VtxoFilter{}},
+			{"spendable only", domain.VtxoFilter{SpendableOnly: true}},
+			{"spent only", domain.VtxoFilter{SpentOnly: true}},
+			{"recoverable only", domain.VtxoFilter{RecoverableOnly: true}},
+			{"renewable only", domain.VtxoFilter{RenewableOnly: true}},
+		}
+
+		for _, mode := range modes {
+			t.Run(mode.name, func(t *testing.T) {
+				filter := mode.filter
+				filter.Pubkeys = []string{pk}
+
+				want := make([]domain.Vtxo, 0, len(all))
+				for _, vtxo := range all {
+					if matchesFilter(filter, vtxo) {
+						want = append(want, vtxo)
+					}
+				}
+
+				got, total, err := svc.Vtxos().GetVtxosWithPubKeys(
+					ctx, filter, domain.Page{Limit: 100},
+				)
+				require.NoError(t, err)
+				require.Equal(t, int32(len(want)), total)
+				require.ElementsMatch(t, outpointsOf(want), outpointsOf(got))
+
+				for i := 1; i < len(got); i++ {
+					require.GreaterOrEqual(t, got[i-1].CreatedAt, got[i].CreatedAt)
+				}
+
+				// A zero limit is how a request without a page reads: the
+				// whole set, in the same order, with the same total.
+				unbounded, unboundedTotal, err := svc.Vtxos().GetVtxosWithPubKeys(
+					ctx, filter, domain.Page{},
+				)
+				require.NoError(t, err)
+				require.Equal(t, total, unboundedTotal)
+				require.Equal(t, outpointsOf(got), outpointsOf(unbounded))
+
+				if total == 0 {
+					return
+				}
+
+				walked := make([]domain.Outpoint, 0, total)
+				for offset := int32(0); offset < total; offset++ {
+					page, pageTotal, err := svc.Vtxos().GetVtxosWithPubKeys(
+						ctx, filter, domain.Page{Limit: 1, Offset: offset},
+					)
+					require.NoError(t, err)
+					require.Equal(t, total, pageTotal)
+					require.Len(t, page, 1)
+					walked = append(walked, page[0].Outpoint)
+				}
+				require.ElementsMatch(t, outpointsOf(want), walked)
+				require.Len(t, dedupOutpoints(walked), len(walked))
+
+				page, pastTotal, err := svc.Vtxos().GetVtxosWithPubKeys(
+					ctx, filter, domain.Page{Limit: 10, Offset: total},
+				)
+				require.NoError(t, err)
+				require.Empty(t, page)
+				require.Equal(t, total, pastTotal, "an out of range page still reports the total")
+			})
+		}
+
+		t.Run("total counts vtxos, not asset rows", func(t *testing.T) {
+			ctx := t.Context()
+			assetPk := randomString(32)
+			cmtTxid := randomString(32)
+
+			multi := domain.Vtxo{
+				Outpoint:           domain.Outpoint{Txid: randomString(32), VOut: 0},
+				PubKey:             assetPk,
+				Amount:             330,
+				ExpiresAt:          now + 3600,
+				CreatedAt:          now,
+				RootCommitmentTxid: cmtTxid,
+				CommitmentTxids:    []string{cmtTxid},
+				// Reuses assets the suite already inserted: postgres has a
+				// foreign key from asset_projection onto asset.
+				Assets: []domain.AssetDenomination{
+					{AssetId: "asset1", Amount: 1000},
+					{AssetId: "asset2", Amount: 2000},
+				},
+			}
+			require.NoError(t, svc.Vtxos().AddVtxos(ctx, []domain.Vtxo{multi}))
+
+			got, total, err := svc.Vtxos().GetVtxosWithPubKeys(
+				ctx,
+				domain.VtxoFilter{Pubkeys: []string{assetPk}},
+				domain.Page{Limit: 100},
+			)
+			require.NoError(t, err)
+			require.Equal(t, int32(1), total, "one vtxo, not one per asset")
+			require.Len(t, got, 1)
+			require.Len(t, got[0].Assets, 2, "its assets still come back whole")
+		})
+
+		// PendingOnly is not expressed by matchesFilter; pin it against the
+		// dedicated query instead.
+		t.Run("pending only", func(t *testing.T) {
+			want, err := svc.Vtxos().GetPendingSpentVtxosWithOutpoints(ctx, outpointsOf(seeded))
+			require.NoError(t, err)
+			require.NotEmpty(t, want, "fixture must contain a pending spent vtxo")
+
+			got, total, err := svc.Vtxos().GetVtxosWithPubKeys(
+				ctx,
+				domain.VtxoFilter{Pubkeys: []string{pk}, PendingOnly: true},
+				domain.Page{Limit: 100},
+			)
+			require.NoError(t, err)
+			require.Equal(t, int32(len(want)), total)
+			require.ElementsMatch(t, outpointsOf(want), outpointsOf(got))
+		})
+	})
+}
+
+func testVtxosWithAssetsPage(t *testing.T, svc ports.RepoManager) {
+	t.Run("test_get_vtxos_with_assets_page", func(t *testing.T) {
+		ctx := t.Context()
+		now := time.Now().Unix()
+		assetID := randomString(34)
+		otherAssetID := randomString(34)
+		pk := randomString(32)
+		cmtTxid := randomString(32)
+
+		count, err := svc.Assets().AddAssets(ctx, map[string][]domain.Asset{
+			randomString(32): {{Id: assetID}, {Id: otherAssetID}},
+		})
+		require.NoError(t, err)
+		require.Equal(t, 2, count)
+
+		newVtxo := func(assets ...domain.AssetDenomination) domain.Vtxo {
+			return domain.Vtxo{
+				Outpoint:           domain.Outpoint{Txid: randomString(32), VOut: 0},
+				PubKey:             pk,
+				Amount:             330,
+				ExpiresAt:          now + 3600,
+				CreatedAt:          now + 10,
+				RootCommitmentTxid: cmtTxid,
+				CommitmentTxids:    []string{cmtTxid},
+				Assets:             assets,
+			}
+		}
+
+		held := domain.AssetDenomination{AssetId: assetID, Amount: 10}
+		other := domain.AssetDenomination{AssetId: otherAssetID, Amount: 20}
+		seeded := seedFilterVtxos(t, svc, pk, now, held)
+		multi := newVtxo(held, other)
+		otherOnly := newVtxo(other)
+		require.NoError(t, svc.Vtxos().AddVtxos(ctx, []domain.Vtxo{
+			multi, otherOnly, newVtxo(),
+		}))
+
+		all, err := svc.Vtxos().GetVtxos(ctx, append(outpointsOf(seeded), multi.Outpoint))
+		require.NoError(t, err)
+		assetFilter := domain.VtxoFilter{AssetIDs: []string{assetID}}
+
+		modes := []struct {
+			name   string
+			filter domain.VtxoFilter
+		}{
+			{"no filter", domain.VtxoFilter{}},
+			{"spendable only", domain.VtxoFilter{SpendableOnly: true}},
+			{"spent only", domain.VtxoFilter{SpentOnly: true}},
+			{"recoverable only", domain.VtxoFilter{RecoverableOnly: true}},
+			{"renewable only", domain.VtxoFilter{RenewableOnly: true}},
+		}
+
+		for _, mode := range modes {
+			t.Run(mode.name, func(t *testing.T) {
+				filter := mode.filter
+				filter.AssetIDs = []string{assetID}
+
+				want := make([]domain.Vtxo, 0, len(all))
+				for _, vtxo := range all {
+					if matchesFilter(filter, vtxo) {
+						want = append(want, vtxo)
+					}
+				}
+				require.NotEmpty(t, want, "fixture must contain a vtxo for this mode")
+
+				got, total, err := svc.Vtxos().GetVtxosWithAssets(
+					ctx, filter, domain.Page{Limit: 100},
+				)
+				require.NoError(t, err)
+				require.Equal(t, int32(len(want)), total)
+				require.ElementsMatch(t, outpointsOf(want), outpointsOf(got))
+
+				for i := 1; i < len(got); i++ {
+					require.GreaterOrEqual(t, got[i-1].CreatedAt, got[i].CreatedAt)
+				}
+			})
+		}
+
+		t.Run("pending only", func(t *testing.T) {
+			want, err := svc.Vtxos().GetPendingSpentVtxosWithOutpoints(ctx, outpointsOf(seeded))
+			require.NoError(t, err)
+			require.NotEmpty(t, want, "fixture must contain a pending spent vtxo")
+
+			got, total, err := svc.Vtxos().GetVtxosWithAssets(
+				ctx,
+				domain.VtxoFilter{AssetIDs: []string{assetID}, PendingOnly: true},
+				domain.Page{Limit: 100},
+			)
+			require.NoError(t, err)
+			require.Equal(t, int32(len(want)), total)
+			require.ElementsMatch(t, outpointsOf(want), outpointsOf(got))
+		})
+
+		t.Run("time range", func(t *testing.T) {
+			hourAgo := time.Now().Add(-time.Hour).UnixMilli()
+			inAnHour := time.Now().Add(time.Hour).UnixMilli()
+			got, total, err := svc.Vtxos().GetVtxosWithAssets(
+				ctx,
+				domain.VtxoFilter{AssetIDs: []string{assetID}, After: hourAgo},
+				domain.Page{Limit: 100},
+			)
+			require.NoError(t, err)
+			require.Equal(t, int32(len(all)), total)
+			require.ElementsMatch(t, outpointsOf(all), outpointsOf(got))
+
+			for _, filter := range []domain.VtxoFilter{
+				{AssetIDs: []string{assetID}, After: inAnHour},
+				{AssetIDs: []string{assetID}, Before: hourAgo},
+			} {
+				got, total, err = svc.Vtxos().GetVtxosWithAssets(
+					ctx, filter, domain.Page{Limit: 100},
+				)
+				require.NoError(t, err)
+				require.Zero(t, total)
+				require.Empty(t, got)
+			}
+		})
+
+		t.Run("paging partitions the set", func(t *testing.T) {
+			walked := make([]domain.Outpoint, 0, len(all))
+			for offset := range int32(len(all)) {
+				page, total, err := svc.Vtxos().GetVtxosWithAssets(
+					ctx, assetFilter, domain.Page{Limit: 1, Offset: offset},
+				)
+				require.NoError(t, err)
+				require.Equal(t, int32(len(all)), total)
+				require.Len(t, page, 1)
+				walked = append(walked, page[0].Outpoint)
+			}
+			require.ElementsMatch(t, outpointsOf(all), walked)
+
+			page, total, err := svc.Vtxos().GetVtxosWithAssets(
+				ctx, assetFilter, domain.Page{Limit: 10, Offset: int32(len(all))},
+			)
+			require.NoError(t, err)
+			require.Empty(t, page)
+			require.Equal(t, int32(len(all)), total, "an out of range page still reports the total")
+		})
+
+		t.Run("a vtxo with several assets comes back once and whole", func(t *testing.T) {
+			got, _, err := svc.Vtxos().GetVtxosWithAssets(ctx, assetFilter, domain.Page{Limit: 100})
+			require.NoError(t, err)
+
+			matches := 0
+			for _, vtxo := range got {
+				if vtxo.Outpoint == multi.Outpoint {
+					matches++
+					require.ElementsMatch(t, multi.Assets, vtxo.Assets)
+				}
+			}
+			require.Equal(t, 1, matches)
+		})
+
+		t.Run("a vtxo holding several of the assets is counted once", func(t *testing.T) {
+			got, total, err := svc.Vtxos().GetVtxosWithAssets(
+				ctx,
+				domain.VtxoFilter{AssetIDs: []string{assetID, otherAssetID}},
+				domain.Page{Limit: 100},
+			)
+			require.NoError(t, err)
+			want := append(outpointsOf(all), otherOnly.Outpoint)
+			require.Equal(t, int32(len(want)), total)
+			require.ElementsMatch(t, want, outpointsOf(got))
+		})
+
+		t.Run("an unknown asset has no vtxos", func(t *testing.T) {
+			got, total, err := svc.Vtxos().GetVtxosWithAssets(
+				ctx, domain.VtxoFilter{AssetIDs: []string{randomString(34)}}, domain.Page{Limit: 100},
+			)
+			require.NoError(t, err)
+			require.Zero(t, total)
+			require.Empty(t, got)
+		})
 	})
 }
 
@@ -3542,9 +4500,12 @@ func testConvictionRepository(t *testing.T, svc ports.RepoManager) {
 		require.Error(t, err)
 		require.Nil(t, conviction)
 
-		scriptConviction, err := repo.GetActiveScriptConvictions(ctx, "non-existent-script")
+		scriptConvictions, err := repo.GetActiveScriptsConvictions(
+			ctx, []string{"non-existent-script"},
+		)
 		require.NoError(t, err)
-		require.Empty(t, scriptConviction)
+		require.Empty(t, scriptConvictions)
+		require.Nil(t, scriptConvictions)
 
 		convictions, err := repo.GetAll(ctx, time.Now().Add(-time.Hour), time.Now())
 		require.NoError(t, err)
@@ -3587,19 +4548,32 @@ func testConvictionRepository(t *testing.T, svc ports.RepoManager) {
 		require.NotNil(t, retrievedConviction2)
 		assertConvictionEqual(t, conviction2, retrievedConviction2)
 
-		activeConviction1, err := repo.GetActiveScriptConvictions(ctx, script1)
+		scriptConvictions, err = repo.GetActiveScriptsConvictions(ctx, []string{script1, script2})
 		require.NoError(t, err)
+		require.NotNil(t, scriptConvictions)
+		require.NotEmpty(t, scriptConvictions)
+		require.Len(t, scriptConvictions, 2)
+
+		activeConviction1 := scriptConvictions[script1]
 		require.NotNil(t, activeConviction1)
 		require.Len(t, activeConviction1, 1)
 		require.Equal(t, script1, activeConviction1[0].Script)
 		require.False(t, activeConviction1[0].IsPardoned())
 
-		activeConviction2, err := repo.GetActiveScriptConvictions(ctx, script2)
-		require.NoError(t, err)
+		activeConviction2 := scriptConvictions[script2]
 		require.NotNil(t, activeConviction2)
 		require.Len(t, activeConviction2, 1)
 		require.Equal(t, script2, activeConviction2[0].Script)
 		require.False(t, activeConviction2[0].IsPardoned())
+
+		scriptConvictions, err = repo.GetActiveScriptsConvictions(
+			ctx, []string{script1, "non-existent-script", script2},
+		)
+		require.NoError(t, err)
+		require.Len(t, scriptConvictions, 2)
+		require.Contains(t, scriptConvictions, script1)
+		require.Contains(t, scriptConvictions, script2)
+		require.NotContains(t, scriptConvictions, "non-existent-script")
 
 		round1Convictions, err := repo.GetByRoundID(ctx, roundID1)
 		require.NoError(t, err)
@@ -3627,9 +4601,10 @@ func testConvictionRepository(t *testing.T, svc ports.RepoManager) {
 		require.NotNil(t, pardonedConviction)
 		require.True(t, pardonedConviction.IsPardoned())
 
-		activeConvictionAfterPardon, err := repo.GetActiveScriptConvictions(ctx, script1)
+		scriptConvictions, err = repo.GetActiveScriptsConvictions(ctx, []string{script1})
 		require.NoError(t, err)
-		require.Empty(t, activeConvictionAfterPardon)
+		require.Empty(t, scriptConvictions)
+		require.Nil(t, scriptConvictions)
 
 		shortDuration := time.Duration(1) * time.Millisecond
 		crime3 := domain.Crime{
@@ -3643,8 +4618,10 @@ func testConvictionRepository(t *testing.T, svc ports.RepoManager) {
 
 		time.Sleep(10 * time.Millisecond)
 
-		_, err = repo.GetActiveScriptConvictions(ctx, script1)
+		scriptConvictions, err = repo.GetActiveScriptsConvictions(ctx, []string{script1})
 		require.NoError(t, err)
+		require.Empty(t, scriptConvictions)
+		require.Nil(t, scriptConvictions)
 	})
 }
 
@@ -3851,6 +4828,7 @@ func validSettings() domain.Settings {
 		return lt
 	}
 	return domain.Settings{
+		FinalizationLockTTL:           5 * time.Minute,
 		SessionDuration:               30 * time.Second,
 		UnrolledVtxoMinExpiryMargin:   30 * time.Second,
 		BanThreshold:                  3,
@@ -3945,7 +4923,8 @@ func testSettingsRepository(t *testing.T, svc ports.RepoManager) {
 
 		// A further update notifies the handler again with its own changelog.
 		expected.BanThreshold = 9
-		nextChangelog := []string{"ban_threshold"}
+		expected.FinalizationLockTTL = 7 * time.Minute
+		nextChangelog := []string{"ban_threshold", "finalization_lock_ttl"}
 		err = repo.Upsert(ctx, expected, nextChangelog)
 		require.NoError(t, err)
 
@@ -3961,6 +4940,9 @@ func testSettingsRepository(t *testing.T, svc ports.RepoManager) {
 
 func assertSettingsEqual(t *testing.T, expected, actual domain.Settings) {
 	t.Helper()
+	assert.Equal(
+		t, expected.FinalizationLockTTL, actual.FinalizationLockTTL, "FinalizationLockTTL not equal",
+	)
 	assert.Equal(t, expected.SessionDuration, actual.SessionDuration, "SessionDuration not equal")
 	assert.Equal(t, expected.UnrolledVtxoMinExpiryMargin, actual.UnrolledVtxoMinExpiryMargin, "UnrolledVtxoMinExpiryMargin not equal")
 	assert.Equal(t, expected.BanThreshold, actual.BanThreshold, "BanThreshold not equal")
@@ -4103,6 +5085,80 @@ func offchainTxMatch(expected, got domain.OffchainTx) assert.Comparison {
 		}
 		return true
 	}
+}
+
+// seedFilterVtxos writes one vtxo per state the filters discriminate on: live,
+// expired, note, spent, unrolled and swept.
+func seedFilterVtxos(
+	t *testing.T, svc ports.RepoManager, pubkey string, now int64,
+	assets ...domain.AssetDenomination,
+) []domain.Vtxo {
+	t.Helper()
+	ctx := t.Context()
+	cmtTxid := randomString(32)
+
+	newVtxo := func(vout uint32, expiresAt, createdAt int64, note bool) domain.Vtxo {
+		vtxo := domain.Vtxo{
+			Outpoint:  domain.Outpoint{Txid: randomString(32), VOut: vout},
+			PubKey:    pubkey,
+			Amount:    1000,
+			ExpiresAt: expiresAt,
+			CreatedAt: createdAt,
+			Assets:    assets,
+		}
+		if !note {
+			vtxo.RootCommitmentTxid = cmtTxid
+			vtxo.CommitmentTxids = []string{cmtTxid}
+		}
+		return vtxo
+	}
+
+	live := newVtxo(0, now+3600, now, false)
+	expired := newVtxo(1, now-3600, now-10, false)
+	note := newVtxo(2, now+3600, now-20, true)
+	toSpend := newVtxo(3, now+3600, now-30, false)
+	toUnroll := newVtxo(4, now+3600, now-40, false)
+	toSweep := newVtxo(5, now+3600, now-50, false)
+
+	vtxos := []domain.Vtxo{live, expired, note, toSpend, toUnroll, toSweep}
+	require.NoError(t, svc.Vtxos().AddVtxos(ctx, vtxos))
+
+	require.NoError(t, svc.Vtxos().SpendVtxos(
+		ctx, map[domain.Outpoint]string{toSpend.Outpoint: randomString(32)}, randomString(32),
+	))
+	require.NoError(t, svc.Vtxos().UnrollVtxos(ctx, []domain.Outpoint{toUnroll.Outpoint}))
+	// Not spent offchain, so there is no spend to track yet.
+	utxos, err := svc.CosignedUtxos().GetUtxos(ctx, []domain.Outpoint{toUnroll.Outpoint})
+	require.NoError(t, err)
+	require.Empty(t, utxos)
+
+	markerID := toSweep.Outpoint.String()
+	require.NoError(t, svc.Markers().AddMarker(ctx, domain.Marker{ID: markerID, Depth: 0}))
+	require.NoError(t, svc.Markers().UpdateVtxoMarkers(ctx, toSweep.Outpoint, []string{markerID}))
+	require.NoError(t, svc.Markers().BulkSweepMarkers(ctx, []string{markerID}, now))
+
+	return vtxos
+}
+
+func outpointsOf(vtxos []domain.Vtxo) []domain.Outpoint {
+	outpoints := make([]domain.Outpoint, 0, len(vtxos))
+	for _, vtxo := range vtxos {
+		outpoints = append(outpoints, vtxo.Outpoint)
+	}
+	return outpoints
+}
+
+func dedupOutpoints(outpoints []domain.Outpoint) []domain.Outpoint {
+	seen := make(map[domain.Outpoint]struct{}, len(outpoints))
+	deduped := make([]domain.Outpoint, 0, len(outpoints))
+	for _, o := range outpoints {
+		if _, ok := seen[o]; ok {
+			continue
+		}
+		seen[o] = struct{}{}
+		deduped = append(deduped, o)
+	}
+	return deduped
 }
 
 func randomString(len int) string {
@@ -4909,6 +5965,15 @@ func testSweepableUnrolledExcludesMarkerSwept(t *testing.T, svc ports.RepoManage
 			{Txid: txid3, VOut: 0},
 		}
 		require.NoError(t, svc.Vtxos().UnrollVtxos(ctx, unrollOutpoints))
+		// The spend recorded before the unroll is tracked for each one.
+		utxos, err := svc.CosignedUtxos().GetUtxos(ctx, unrollOutpoints)
+		require.NoError(t, err)
+		require.Len(t, utxos, len(unrollOutpoints))
+		for _, utxo := range utxos {
+			require.Equal(t, "spentby-"+suffix, utxo.Spend.Txid)
+			require.False(t, utxo.Spend.IsConfirmed())
+			require.Equal(t, pubkey, utxo.PubKey)
+		}
 
 		// Sweep only marker-X
 		sweptAt := time.Now().Unix()
@@ -5425,6 +6490,30 @@ func testConvergentMultiParentMarkerDAG(t *testing.T, svc ports.RepoManager) {
 	})
 }
 
+// The databases of this test binary, which resets them: no other package uses them.
+func pgConnect(tb testing.TB) string      { return testDatabase(tb, "projection_test") }
+func pgEventConnect(tb testing.TB) string { return testDatabase(tb, "event_test") }
+
+// testDatabase returns the DSN of the named database of the postgres container started by
+// `make pgtest`, creating the database if it does not exist yet.
+func testDatabase(tb testing.TB, name string) string {
+	tb.Helper()
+	const dsn = "postgresql://root:secret@127.0.0.1:5432/%s?sslmode=disable"
+	admin, err := sql.Open("postgres", fmt.Sprintf(dsn, "event"))
+	require.NoError(tb, err)
+	defer func() { _ = admin.Close() }()
+
+	var exists bool
+	require.NoError(tb, admin.QueryRow(
+		"SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)", name,
+	).Scan(&exists))
+	if !exists {
+		_, err = admin.Exec("CREATE DATABASE " + pq.QuoteIdentifier(name))
+		require.NoError(tb, err)
+	}
+	return fmt.Sprintf(dsn, name)
+}
+
 func checkVtxos(t *testing.T, expectedVtxos, gotVtxos []domain.Vtxo) {
 	sort.SliceStable(expectedVtxos, func(i, j int) bool {
 		return expectedVtxos[i].Txid < expectedVtxos[j].Txid
@@ -5453,4 +6542,18 @@ func checkVtxos(t *testing.T, expectedVtxos, gotVtxos []domain.Vtxo) {
 		require.ElementsMatch(t, expected.CommitmentTxids, v.CommitmentTxids)
 		require.ElementsMatch(t, expected.Assets, v.Assets)
 	}
+}
+
+func matchesFilter(f domain.VtxoFilter, v domain.Vtxo) bool {
+	switch {
+	case f.SpendableOnly:
+		return !v.Spent && !v.Swept && !v.Unrolled
+	case f.SpentOnly:
+		return v.Spent || v.Swept || v.Unrolled
+	case f.RenewableOnly:
+		return !v.Spent && !v.Unrolled
+	case f.RecoverableOnly:
+		return !v.Spent && !v.Unrolled && (v.Swept || v.IsNote())
+	}
+	return true
 }

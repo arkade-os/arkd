@@ -5,8 +5,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/arkade-os/arkd/internal/core/application"
@@ -16,7 +16,6 @@ import (
 	"github.com/arkade-os/arkd/internal/infrastructure/db"
 	pgdb "github.com/arkade-os/arkd/internal/infrastructure/db/postgres"
 	"github.com/arkade-os/arkd/internal/infrastructure/feemanager"
-	inmemorylivestore "github.com/arkade-os/arkd/internal/infrastructure/live-store/inmemory"
 	redislivestore "github.com/arkade-os/arkd/internal/infrastructure/live-store/redis"
 	blockscheduler "github.com/arkade-os/arkd/internal/infrastructure/scheduler/block"
 	timescheduler "github.com/arkade-os/arkd/internal/infrastructure/scheduler/gocron"
@@ -37,14 +36,16 @@ const (
 	bitcoinBlockWeight = 4_000_000
 )
 
+const (
+	redactedValue    = "••••••"
+	redactedPassword = "redacted"
+)
+
 var (
 	supportedEventDbs = supportedType{
-		"badger":   {},
 		"postgres": {},
 	}
 	supportedDbs = supportedType{
-		"badger":   {},
-		"sqlite":   {},
 		"postgres": {},
 	}
 	supportedTxBuilders = supportedType{
@@ -55,8 +56,7 @@ var (
 		"file": {},
 	}
 	supportedLiveStores = supportedType{
-		"inmemory": {},
-		"redis":    {},
+		"redis": {},
 	}
 	supportedIndexerExposures = supportedType{
 		"public":   {},
@@ -69,7 +69,6 @@ type Config struct {
 	Datadir         string
 	Port            uint32
 	AdminPort       uint32
-	DbMigrationPath string
 	NoTLS           bool
 	NoMacaroons     bool
 	LogLevel        int
@@ -78,10 +77,8 @@ type Config struct {
 
 	DbType                     string
 	EventDbType                string
-	DbDir                      string
 	DbUrl                      string
 	EventDbUrl                 string
-	EventDbDir                 string
 	PostgresAutoCreateDB       bool
 	PostgresMaxOpenConn        int
 	PostgresMaxIdleConn        int
@@ -94,6 +91,7 @@ type Config struct {
 	LiveStoreType              string
 	RedisUrl                   string
 	RedisTxNumOfRetries        int
+	FinalizationLockTTL        int64
 	WalletAddr                 string
 	SignerAddr                 string
 	VtxoTreeExpiry             arklib.RelativeLocktime
@@ -169,16 +167,62 @@ type Config struct {
 func (c *Config) String() string {
 	clone := *c
 	if clone.UnlockerPassword != "" {
-		clone.UnlockerPassword = "••••••"
+		clone.UnlockerPassword = redactedValue
 	}
 	if clone.IndexerSigningKey != "" {
-		clone.IndexerSigningKey = "••••••"
+		clone.IndexerSigningKey = redactedValue
 	}
+	clone.DbUrl = redactDSN(clone.DbUrl)
+	clone.EventDbUrl = redactDSN(clone.EventDbUrl)
+	clone.RedisUrl = redactDSN(clone.RedisUrl)
+
 	json, err := json.MarshalIndent(clone, "", "  ")
 	if err != nil {
 		return fmt.Sprintf("error while marshalling config JSON: %s", err)
 	}
 	return string(json)
+}
+
+func redactDSN(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" {
+		return redactedValue
+	}
+
+	_, userRedacted := u.User.Password()
+	if userRedacted {
+		u.User = url.UserPassword(u.User.Username(), redactedPassword)
+	}
+
+	query := u.Query()
+	queryRedacted := false
+	for key, values := range query {
+		if !isSecretQueryParam(key) {
+			continue
+		}
+		for i := range values {
+			values[i] = redactedPassword
+		}
+		queryRedacted = true
+	}
+	if queryRedacted {
+		u.RawQuery = query.Encode()
+	}
+
+	if !userRedacted && !queryRedacted {
+		return raw
+	}
+	return u.String()
+}
+
+func isSecretQueryParam(key string) bool {
+	key = strings.ToLower(key)
+	return strings.Contains(key, "password") ||
+		strings.Contains(key, "secret") ||
+		strings.Contains(key, "token")
 }
 
 var (
@@ -203,6 +247,7 @@ var (
 	LiveStoreType             = "LIVE_STORE_TYPE"
 	RedisUrl                  = "REDIS_URL"
 	RedisTxNumOfRetries       = "REDIS_NUM_OF_RETRIES"
+	FinalizationLockTTL       = "FINALIZATION_LOCK_TTL"
 	LogLevel                  = "LOG_LEVEL"
 	VtxoTreeExpiry            = "VTXO_TREE_EXPIRY"
 	UnilateralExitDelay       = "UNILATERAL_EXIT_DELAY"
@@ -274,6 +319,7 @@ var (
 	defaultTxBuilderType       = "covenantless"
 	defaultLiveStoreType       = "redis"
 	defaultRedisTxNumOfRetries = 10
+	defaultFinalizationLockTTL = 300 // seconds
 	defaultEsploraURL          = "https://blockstream.info/api"
 	defaultArkadeExplorerURL   = "https://arkade.space"
 	defaultLogLevel            = 4
@@ -344,6 +390,7 @@ func LoadConfig() (*Config, error) {
 	viper.SetDefault(VtxoMinAmount, defaultVtxoMinAmount)
 	viper.SetDefault(LiveStoreType, defaultLiveStoreType)
 	viper.SetDefault(RedisTxNumOfRetries, defaultRedisTxNumOfRetries)
+	viper.SetDefault(FinalizationLockTTL, defaultFinalizationLockTTL)
 	viper.SetDefault(OtelPushInterval, defaultOtelPushInterval)
 	viper.SetDefault(HeartbeatInterval, defaultHeartbeatInterval)
 	viper.SetDefault(SettlementMinExpiryGap, defaultSettlementMinExpiryGap)
@@ -364,8 +411,6 @@ func LoadConfig() (*Config, error) {
 	if err := initDatadir(); err != nil {
 		return nil, fmt.Errorf("failed to create datadir: %s", err)
 	}
-
-	dbPath := filepath.Join(viper.GetString(Datadir), "db")
 
 	var eventDbUrl string
 	if viper.GetString(EventDbType) == "postgres" {
@@ -393,7 +438,7 @@ func LoadConfig() (*Config, error) {
 
 	signerAddr := viper.GetString(SignerAddr)
 	if signerAddr == "" {
-		signerAddr = viper.GetString(WalletAddr)
+		return nil, fmt.Errorf("ARKD_SIGNER_ADDR is required")
 	}
 
 	// In case the admin port is unset, fallback to service port.
@@ -461,10 +506,9 @@ func LoadConfig() (*Config, error) {
 		LiveStoreType:             viper.GetString(LiveStoreType),
 		RedisUrl:                  redisUrl,
 		RedisTxNumOfRetries:       viper.GetInt(RedisTxNumOfRetries),
+		FinalizationLockTTL:       viper.GetInt64(FinalizationLockTTL),
 		NoTLS:                     viper.GetBool(NoTLS),
-		DbDir:                     dbPath,
 		DbUrl:                     dbUrl,
-		EventDbDir:                dbPath,
 		EventDbUrl:                eventDbUrl,
 		PostgresAutoCreateDB:      viper.GetBool(PostgresAutoCreateDB),
 		PostgresMaxOpenConn:       viper.GetInt(PostgresMaxOpenConn),
@@ -738,11 +782,7 @@ func (c *Config) repoManager() error {
 	var err error
 	var eventStoreConfig []interface{}
 	var dataStoreConfig []interface{}
-	logger := log.New()
-
 	switch c.EventDbType {
-	case "badger":
-		eventStoreConfig = []interface{}{c.EventDbDir, logger}
 	case "postgres":
 		eventStoreConfig = []interface{}{
 			c.EventDbUrl,
@@ -758,10 +798,6 @@ func (c *Config) repoManager() error {
 	}
 
 	switch c.DbType {
-	case "badger":
-		dataStoreConfig = []interface{}{c.DbDir, logger}
-	case "sqlite":
-		dataStoreConfig = []interface{}{c.DbDir}
 	case "postgres":
 		dataStoreConfig = []interface{}{
 			c.DbUrl,
@@ -859,15 +895,17 @@ func (c *Config) liveStoreService() error {
 	var liveStoreSvc ports.LiveStore
 	var err error
 	switch c.LiveStoreType {
-	case "inmemory":
-		liveStoreSvc = inmemorylivestore.NewLiveStore(c.txBuilder)
 	case "redis":
 		redisOpts, err := redis.ParseURL(c.RedisUrl)
 		if err != nil {
 			return fmt.Errorf("invalid REDIS_URL: %w", err)
 		}
 		rdb := redis.NewClient(redisOpts)
-		liveStoreSvc = redislivestore.NewLiveStore(rdb, c.txBuilder, c.RedisTxNumOfRetries)
+		liveStoreSvc = redislivestore.NewLiveStore(
+			rdb,
+			c.txBuilder,
+			c.RedisTxNumOfRetries,
+		)
 	default:
 		err = fmt.Errorf("unknown liveStore type")
 	}
@@ -973,6 +1011,7 @@ func (c *Config) getSettings() (*domain.Settings, error) {
 
 	settings, err := domain.NewSettings(
 		c.SessionDuration, c.UnrolledVtxoMinExpiryMargin, c.BanThreshold, c.BanDuration,
+		c.FinalizationLockTTL,
 		c.SettlementMinExpiryGap, c.VtxoNoCsvValidationCutoffDate,
 		int64(c.RoundMinParticipantsCount), int64(c.RoundMaxParticipantsCount),
 		c.VtxoMinAmount, c.VtxoMaxAmount, c.UtxoMinAmount, c.UtxoMaxAmount,

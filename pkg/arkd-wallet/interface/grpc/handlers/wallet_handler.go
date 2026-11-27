@@ -2,14 +2,12 @@ package handlers
 
 import (
 	"context"
-	"encoding/hex"
 	"errors"
 
 	arkwalletv1 "github.com/arkade-os/arkd/api-spec/protobuf/gen/arkwallet/v1"
 	application "github.com/arkade-os/arkd/pkg/arkd-wallet/core/application"
-	"github.com/btcsuite/btcd/btcec/v2"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/google/uuid"
 	log "github.com/sirupsen/logrus"
 	"google.golang.org/grpc/codes"
@@ -311,18 +309,6 @@ func (h *walletHandler) GetTransaction(
 	return &arkwalletv1.GetTransactionResponse{TxHex: tx}, nil
 }
 
-func (h *walletHandler) SignMessage(
-	ctx context.Context, req *arkwalletv1.SignMessageRequest,
-) (*arkwalletv1.SignMessageResponse, error) {
-	return nil, status.Errorf(codes.Unimplemented, "method SignMessage not implemented")
-}
-
-func (h *walletHandler) VerifyMessageSignature(
-	ctx context.Context, req *arkwalletv1.VerifyMessageSignatureRequest,
-) (*arkwalletv1.VerifyMessageSignatureResponse, error) {
-	return nil, status.Errorf(codes.Unimplemented, "method VerifyMessageSignature not implemented")
-}
-
 func (h *walletHandler) GetCurrentBlockTime(
 	ctx context.Context, _ *arkwalletv1.GetCurrentBlockTimeRequest,
 ) (*arkwalletv1.GetCurrentBlockTimeResponse, error) {
@@ -432,24 +418,12 @@ func (h *walletHandler) NotificationStream(
 				return nil
 			}
 
-			entries := make([]*arkwalletv1.VtoxsPerScript, 0, len(notification))
-			for script, vtxos := range notification {
-				entry := &arkwalletv1.VtoxsPerScript{
-					Script: script,
-					Vtxos:  make([]*arkwalletv1.VtxoWithKey, 0, len(vtxos)),
-				}
-				for _, v := range vtxos {
-					entry.Vtxos = append(entry.Vtxos, &arkwalletv1.VtxoWithKey{
-						Txid:  v.Txid,
-						Vout:  v.Index,
-						Value: v.Value,
-					})
-				}
-				entries = append(entries, entry)
-			}
-
 			resp := &arkwalletv1.NotificationStreamResponse{
-				Entries: entries,
+				Txid:              notification.Txid,
+				Inputs:            toUtxos(notification.Inputs),
+				Outputs:           toUtxos(notification.Outputs),
+				ConfirmedAtTime:   notification.ConfirmedAtTime,
+				ConfirmedAtHeight: notification.ConfirmedAtHeight,
 			}
 			if err := stream.Send(resp); err != nil {
 				return err
@@ -486,23 +460,6 @@ func (h *walletHandler) Withdraw(
 	return &arkwalletv1.WithdrawResponse{Txid: txid}, nil
 }
 
-func (h *walletHandler) LoadSignerKey(
-	ctx context.Context, req *arkwalletv1.LoadSignerKeyRequest,
-) (*arkwalletv1.LoadSignerKeyResponse, error) {
-	key := req.GetPrivateKey()
-	if len(key) <= 0 {
-		return nil, status.Errorf(codes.InvalidArgument, "missing private key")
-	}
-	buf, err := hex.DecodeString(key)
-	if err != nil {
-		return nil, status.Errorf(codes.InvalidArgument, "invalid private key format, must be hex")
-	}
-	prvkey, _ := btcec.PrivKeyFromBytes(buf)
-	if err := h.wallet.LoadSignerKey(ctx, prvkey); err != nil {
-		return nil, err
-	}
-	return &arkwalletv1.LoadSignerKeyResponse{}, nil
-}
 func (h *walletHandler) RescanUtxos(
 	ctx context.Context, req *arkwalletv1.RescanUtxosRequest,
 ) (*arkwalletv1.RescanUtxosResponse, error) {
@@ -554,4 +511,20 @@ func toTxInput(u application.Utxo) *arkwalletv1.TxInput {
 		Script: u.Script,
 		Value:  u.Value,
 	}
+}
+
+func toUtxos(utxos []application.Utxo) []*arkwalletv1.Utxo {
+	if len(utxos) <= 0 {
+		return nil
+	}
+	res := make([]*arkwalletv1.Utxo, 0, len(utxos))
+	for _, u := range utxos {
+		res = append(res, &arkwalletv1.Utxo{
+			Txid:   u.Txid,
+			Vout:   u.Index,
+			Value:  u.Value,
+			Script: u.Script,
+		})
+	}
+	return res
 }

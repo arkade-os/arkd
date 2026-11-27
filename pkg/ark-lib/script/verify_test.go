@@ -8,9 +8,9 @@ import (
 	"github.com/arkade-os/arkd/pkg/ark-lib/txutils"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
-	"github.com/btcsuite/btcd/btcutil/psbt"
-	"github.com/btcsuite/btcd/txscript"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/psbt/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/stretchr/testify/require"
 )
 
@@ -151,6 +151,26 @@ func TestVerifyTapscriptSigs(t *testing.T) {
 
 			_, err = script.VerifyTapscriptSigs(packet, prevoutFetcher)
 			require.Error(t, err)
+		})
+
+		t.Run("tampered internal key in control block", func(t *testing.T) {
+			setup, privKey2 := newTwoKeySetup(t)
+			packet, prevoutFetcher := buildTx(t, setup)
+
+			sig1 := makeSignature(t, setup.privKey, packet, 0, setup.leaf, prevoutFetcher)
+			sig2 := makeSignature(t, privKey2, packet, 0, setup.leaf, prevoutFetcher)
+			packet.Inputs[0].TaprootScriptSpendSig = []*psbt.TaprootScriptSpendSig{sig1, sig2}
+
+			otherKey, err := btcec.NewPrivateKey()
+			require.NoError(t, err)
+
+			corrupted := make([]byte, len(setup.controlBlockBytes))
+			copy(corrupted, setup.controlBlockBytes)
+			copy(corrupted[1:33], schnorr.SerializePubKey(otherKey.PubKey()))
+			packet.Inputs[0].TaprootLeafScript[0].ControlBlock = corrupted
+
+			_, err = script.VerifyTapscriptSigs(packet, prevoutFetcher)
+			require.ErrorContains(t, err, "internal key")
 		})
 
 		t.Run("invalid signature bytes", func(t *testing.T) {

@@ -17,10 +17,10 @@ import (
 	"github.com/arkade-os/arkd/pkg/ark-lib/txutils"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
-	"github.com/btcsuite/btcd/btcutil/psbt"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/txscript"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/psbt/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/stretchr/testify/require"
 )
 
@@ -149,6 +149,22 @@ func TestVerifyIntent(t *testing.T) {
 				p := buildNoteProof(t, s, corrupted)
 				err = intent.Verify(serializeProof(t, p), noteProofMessage, nil)
 				require.ErrorContains(t, err, "invalid control block")
+			})
+
+			t.Run("tampered internal key in control block", func(t *testing.T) {
+				s := newNoteClosureSetup(t)
+				otherKey, err := btcec.NewPrivateKey()
+				require.NoError(t, err)
+
+				corrupted := make([]byte, len(s.cbBytes))
+				copy(corrupted, s.cbBytes)
+				copy(corrupted[1:33], schnorr.SerializePubKey(otherKey.PubKey()))
+
+				p := buildNoteProof(t, s, corrupted)
+				setNotePreimage(t, p, 1, s.preimage)
+
+				err = intent.Verify(serializeProof(t, p), noteProofMessage, nil)
+				require.ErrorContains(t, err, "internal key")
 			})
 
 			t.Run("missing preimage", func(t *testing.T) {

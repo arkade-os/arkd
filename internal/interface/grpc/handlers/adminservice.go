@@ -154,15 +154,7 @@ func (a *adminHandler) GetRounds(
 		return nil, status.Errorf(codes.Internal, "%s", err.Error())
 	}
 
-	// rounds is deprecated but still populated: dropping it would silently break
-	// clients reading the pre-summaries response.
-	roundIds := make([]string, 0, len(summaries))
-	for _, summary := range summaries {
-		roundIds = append(roundIds, summary.RoundId)
-	}
-
 	return &arkv1.GetRoundsResponse{
-		Rounds:    roundIds,
 		Summaries: roundSummaries(summaries).toProto(),
 	}, nil
 }
@@ -841,6 +833,7 @@ func (a *adminHandler) GetSettings(
 	var protoSettings *arkv1.Settings
 	if settings != nil {
 		protoSettings = &arkv1.Settings{
+			FinalizationLockTtl:           formatDuration(settings.FinalizationLockTTL),
 			SessionDuration:               formatDuration(settings.SessionDuration),
 			UnrolledVtxoMinExpiryMargin:   formatDuration(settings.UnrolledVtxoMinExpiryMargin),
 			BanThreshold:                  formatUint64(settings.BanThreshold),
@@ -1100,7 +1093,17 @@ func parseSettings(settings *arkv1.Settings) (*domain.SettingsUpdate, error) {
 		return nil, err
 	}
 
+	if ttl := settings.FinalizationLockTtl; ttl != nil {
+		if *ttl <= 0 {
+			return nil, fmt.Errorf("finalization lock TTL must be positive")
+		}
+		if *ttl > math.MaxInt64/int64(time.Second) {
+			return nil, fmt.Errorf("finalization lock TTL is too large")
+		}
+	}
+
 	return &domain.SettingsUpdate{
+		FinalizationLockTTL:           parseDuration(settings.FinalizationLockTtl),
 		SessionDuration:               parseDuration(settings.SessionDuration),
 		UnrolledVtxoMinExpiryMargin:   parseDuration(settings.UnrolledVtxoMinExpiryMargin),
 		BanThreshold:                  banThreshold,
