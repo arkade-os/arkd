@@ -94,10 +94,6 @@
           ENCLAVE_AWS_REGION = "eu-central-1";
           ENCLAVE_UPSTREAM = "h2c";
           ENCLAVE_APP_PORT = "6061";
-          ENCLAVE_FQDN = "signer.enclave.arkade.sh";
-          ENCLAVE_USE_ACME = "true";
-          ENCLAVE_ACME_DIRECTORY = "https://acme-v02.api.letsencrypt.org/directory";
-          ENCLAVE_ACME_EMAIL = "ops@arklabs.xyz";
           ENCLAVE_OTEL_ENDPOINT_ENV = "ARKD_SIGNER_OTEL_COLLECTOR_ENDPOINT";
           ENCLAVE_OTEL_TOKEN_ENV = "ARKD_SIGNER_OTEL_TOKEN";
           ENCLAVE_INHERIT_SECRETS_CONFIG = builtins.toJSON [
@@ -143,10 +139,6 @@
           ENCLAVE_AWS_REGION = "eu-central-1";
           ENCLAVE_UPSTREAM = "h2c";
           ENCLAVE_APP_PORT = "6061";
-          ENCLAVE_FQDN = "signer.enclave.btcstaging.arkade.sh";
-          ENCLAVE_USE_ACME = "true";
-          ENCLAVE_ACME_DIRECTORY = "https://acme-v02.api.letsencrypt.org/directory";
-          ENCLAVE_ACME_EMAIL = "ops@arklabs.xyz";
           ENCLAVE_OTEL_ENDPOINT_ENV = "ARKD_SIGNER_OTEL_COLLECTOR_ENDPOINT";
           ENCLAVE_OTEL_TOKEN_ENV = "ARKD_SIGNER_OTEL_TOKEN";
           ENCLAVE_INHERIT_SECRETS_CONFIG = builtins.toJSON [
