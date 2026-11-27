@@ -1652,6 +1652,11 @@ func (s *service) finalizeOffchainTx(
 				"invalid checkpoint tx %s", checkpointTxid,
 			).WithMetadata(errors.PsbtInputMetadata{Txid: checkpointTxid})
 		}
+		if err := verifyFinalizedTxScripts(checkpoint); err != nil {
+			return nil, errors.INVALID_CHECKPOINT_PSBT.New(
+				"checkpoint tx %s fails script validation", checkpointTxid,
+			).WithInternalCause(err)
+		}
 
 		decodedCheckpointTxs[checkpointTxid] = ptx
 		outpoint := ptx.UnsignedTx.TxIn[0].PreviousOutPoint
@@ -4431,6 +4436,20 @@ func (s *service) finalizeRound(roundId string, roundTiming roundTiming, setting
 			))
 			return
 		}
+
+		if convictions, valid := s.verifyForfeitTxsScripts(
+			ctx, roundId, forfeitTxs, banDuration, leaves,
+		); !valid {
+			changes = round.Fail(errors.INTERNAL_ERROR.New("forfeit txs fail script validation"))
+			if len(convictions) > 0 {
+				go func() {
+					if err := s.repoManager.Convictions().Add(ctx, convictions...); err != nil {
+						log.WithError(err).Warn("failed to ban vtxos")
+					}
+				}()
+			}
+			return
+		}
 	}
 
 	log.Debugf("signing commitment transaction for round %s\n", roundId)
@@ -5635,11 +5654,49 @@ func (s *service) verifyForfeitTxsSigs(
 	banDuration *time.Duration,
 	leaves *tweakedLeaves,
 ) []domain.Conviction {
+	convictions, _ := s.convictInvalidForfeitTxs(
+		ctx, roundId, txs, banDuration, func(tx string) error {
+			return s.verifyForfeitTx(tx, leaves)
+		},
+	)
+	return convictions
+}
+
+func (s *service) verifyForfeitTxsScripts(
+	ctx context.Context, roundId string, forfeitTxs []domain.ForfeitTx,
+	banDuration *time.Duration, leaves *tweakedLeaves,
+) (convictions []domain.Conviction, valid bool) {
+	txs := make([]string, 0, len(forfeitTxs))
+	for _, forfeitTx := range forfeitTxs {
+		txs = append(txs, forfeitTx.Tx)
+	}
+	convictions, valid = s.convictInvalidForfeitTxs(
+		ctx, roundId, txs, banDuration, verifyFinalizedTxScripts,
+	)
+	if valid {
+		return nil, true
+	}
+	for _, tx := range txs {
+		if err := s.verifyForfeitTx(tx, leaves); err != nil {
+			log.WithError(err).Errorf(
+				"operator produced an invalid forfeit signature in round %s, cannot ban", roundId,
+			)
+			return nil, false
+		}
+	}
+	return convictions, false
+}
+
+func (s *service) convictInvalidForfeitTxs(
+	ctx context.Context, roundId string, txs []string, banDuration *time.Duration,
+	verify func(tx string) error,
+) (convictions []domain.Conviction, valid bool) {
 	nbWorkers := runtime.NumCPU()
 	jobs := make(chan string, len(txs))
 
 	mutx := &sync.Mutex{}
 	crimes := make(map[domain.Outpoint]domain.Crime) // vtxo outpoint -> crime
+	var invalid atomic.Bool
 
 	wg := sync.WaitGroup{}
 	wg.Add(nbWorkers)
@@ -5649,7 +5706,9 @@ func (s *service) verifyForfeitTxsSigs(
 			defer wg.Done()
 
 			for tx := range jobs {
-				if err := s.verifyForfeitTx(tx, leaves); err != nil {
+				if err := verify(tx); err != nil {
+					invalid.Store(true)
+
 					verificationErr := err
 					vtxoOutpoint, extractErr := extractVtxoOutpointFromSignedForfeitTx(tx)
 					if extractErr != nil {
@@ -5685,7 +5744,7 @@ func (s *service) verifyForfeitTxsSigs(
 	wg.Wait()
 
 	if len(crimes) == 0 {
-		return nil
+		return nil, !invalid.Load()
 	}
 
 	outpoints := make([]domain.Outpoint, 0, len(crimes))
@@ -5701,10 +5760,10 @@ func (s *service) verifyForfeitTxsSigs(
 		log.WithError(err).Errorf(
 			"failed to load vtxos for forfeit convictions in round %s, cannot ban", roundId,
 		)
-		return nil
+		return nil, !invalid.Load()
 	}
 
-	convictions := make([]domain.Conviction, 0, len(vtxos))
+	convictions = make([]domain.Conviction, 0, len(vtxos))
 	for _, vtxo := range vtxos {
 		crime, ok := crimes[vtxo.Outpoint]
 		if !ok {
@@ -5721,7 +5780,7 @@ func (s *service) verifyForfeitTxsSigs(
 		))
 	}
 
-	return convictions
+	return convictions, !invalid.Load()
 }
 
 func (s *service) GetIntentByTxid(
@@ -6302,7 +6361,7 @@ func extractVtxoOutpointFromSignedForfeitTx(tx string) (domain.Outpoint, error) 
 	}
 
 	for i, input := range ptx.Inputs {
-		// at this point, the connector is not signed so the vtxo input is the one with
+		// the connector is a key path spend, so the vtxo input is the only one with
 		// Tapscript sigs
 		if len(input.TaprootScriptSpendSig) == 0 {
 			continue

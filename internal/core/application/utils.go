@@ -16,11 +16,13 @@ import (
 	"github.com/arkade-os/arkd/pkg/ark-lib/extension"
 	"github.com/arkade-os/arkd/pkg/ark-lib/script"
 	"github.com/arkade-os/arkd/pkg/ark-lib/tree"
+	"github.com/arkade-os/arkd/pkg/ark-lib/txsigner"
 	"github.com/arkade-os/arkd/pkg/ark-lib/txutils"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/psbt/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	log "github.com/sirupsen/logrus"
 )
@@ -716,4 +718,42 @@ func vtxosExpiries(vtxos []domain.Vtxo) (map[wire.OutPoint]int64, error) {
 		expiries[wire.OutPoint{Hash: *hash, Index: vtxo.VOut}] = vtxo.ExpiresAt
 	}
 	return expiries, nil
+}
+
+func verifyFinalizedTxScripts(b64 string) error {
+	ptx, err := psbt.NewFromRawBytes(strings.NewReader(b64), true)
+	if err != nil {
+		return fmt.Errorf("failed to parse tx: %w", err)
+	}
+	prevouts, err := txutils.GetPrevOutputFetcher(ptx)
+	if err != nil {
+		return err
+	}
+	txHex, err := txsigner.ExtractFinalizedTx(ptx)
+	if err != nil {
+		return fmt.Errorf("failed to finalize tx: %w", err)
+	}
+	var tx wire.MsgTx
+	if err := tx.Deserialize(hex.NewDecoder(strings.NewReader(txHex))); err != nil {
+		return fmt.Errorf("failed to decode finalized tx: %w", err)
+	}
+
+	sigHashes := txscript.NewTxSigHashes(&tx, prevouts)
+	for i, in := range tx.TxIn {
+		prevout := prevouts.FetchPrevOutput(in.PreviousOutPoint)
+		if prevout == nil {
+			return fmt.Errorf("missing prevout for input %d", i)
+		}
+		engine, err := txscript.NewEngine(
+			prevout.PkScript, &tx, i, txscript.StandardVerifyFlags, nil, sigHashes,
+			prevout.Value, prevouts,
+		)
+		if err != nil {
+			return fmt.Errorf("failed to init script engine for input %d: %w", i, err)
+		}
+		if err := engine.Execute(); err != nil {
+			return fmt.Errorf("input %d fails script validation: %w", i, err)
+		}
+	}
+	return nil
 }

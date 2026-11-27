@@ -1446,6 +1446,32 @@ func TestSubmitOffchainTx(t *testing.T) {
 					},
 					wantErr: "EOF",
 				},
+				{
+					name: "invalid stack",
+					build: func(t *testing.T) testOneShotTx {
+						return newTestOneShotTx(t, 1, withCondition(
+							[]byte{
+								txscript.OP_DROP, txscript.OP_DEPTH, txscript.OP_0,
+								txscript.OP_EQUAL,
+							},
+							wire.TxWitness{{0x01}},
+						))
+					},
+					wantErr: "fails script validation",
+				},
+				{
+					name: "invalid stack value",
+					build: func(t *testing.T) testOneShotTx {
+						return newTestOneShotTx(t, 1, withCondition(
+							[]byte{
+								txscript.OP_IF, txscript.OP_1, txscript.OP_ELSE, txscript.OP_0,
+								txscript.OP_ENDIF,
+							},
+							wire.TxWitness{{0x02}},
+						))
+					},
+					wantErr: "fails script validation",
+				},
 			}
 			for _, tt := range tests {
 				t.Run(tt.name, func(t *testing.T) {
@@ -1583,6 +1609,46 @@ func TestFinalizeOffchainTx(t *testing.T) {
 			appErr = tx.svc.FinalizeOffchainTx(t.Context(), tx.arkTxid, []string{signed})
 			require.Error(t, appErr)
 			require.Contains(t, appErr.Error(), "invalid signature in checkpoint tx")
+		})
+
+		t.Run("checkpoint failing onchain script validation", func(t *testing.T) {
+			tests := []struct {
+				name      string
+				condition []byte
+				witness   wire.TxWitness
+			}{
+				{
+					name: "invalid stack",
+					condition: []byte{
+						txscript.OP_DROP, txscript.OP_DEPTH, txscript.OP_0, txscript.OP_EQUAL,
+					},
+					witness: wire.TxWitness{{0x01}},
+				},
+				{
+					name: "invalid stack value",
+					condition: []byte{
+						txscript.OP_IF, txscript.OP_1, txscript.OP_ELSE, txscript.OP_0,
+						txscript.OP_ENDIF,
+					},
+					witness: wire.TxWitness{{0x02}},
+				},
+			}
+			for _, tt := range tests {
+				t.Run(tt.name, func(t *testing.T) {
+					tx := newTestOneShotTx(t, 1, withCondition(tt.condition, tt.witness))
+
+					resp, appErr := tx.svc.SubmitOffchainTx(
+						t.Context(), tx.checkpointTxs, tx.arkTx,
+					)
+					require.NoError(t, appErr)
+					require.Len(t, resp.SignedCheckpointTxs, 1)
+
+					signed := signTapscriptInputs(t, resp.SignedCheckpointTxs[0], tx.ownerPrv)
+					appErr = tx.svc.FinalizeOffchainTx(t.Context(), tx.arkTxid, []string{signed})
+					require.Error(t, appErr)
+					require.Contains(t, appErr.Error(), "fails script validation")
+				})
+			}
 		})
 	})
 
