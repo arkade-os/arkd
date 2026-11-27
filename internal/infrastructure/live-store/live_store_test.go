@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -1473,6 +1474,7 @@ func runLiveStoreTests(t *testing.T, store ports.LiveStore) {
 							Script:       []byte{9},
 							LeafVersion:  0,
 						},
+						ConditionWitness: wire.TxWitness{{15}, {16}},
 					},
 				},
 			},
@@ -1528,6 +1530,7 @@ func runLiveStoreTests(t *testing.T, store ports.LiveStore) {
 					Script:       []byte{9},
 					LeafVersion:  0,
 				},
+				ConditionWitness: wire.TxWitness{{15}, {16}},
 			},
 			2: {
 				Signatures: []*psbt.TaprootScriptSpendSig{
@@ -1905,6 +1908,12 @@ func sigsMatch(sigs, gotSigs map[uint32]ports.SignedBoardingInput) error {
 			return fmt.Errorf(
 				"input %d - leaf script: got %d leaf version, expected %d",
 				inIndex, gotLS.LeafVersion, ls.LeafVersion,
+			)
+		}
+		if !reflect.DeepEqual(sig.ConditionWitness, gotSig.ConditionWitness) {
+			return fmt.Errorf(
+				"input %d: got %x condition witness, expected %x",
+				inIndex, gotSig.ConditionWitness, sig.ConditionWitness,
 			)
 		}
 	}

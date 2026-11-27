@@ -3,6 +3,8 @@ package e2e_test
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"strings"
@@ -193,7 +195,6 @@ func TestArkadeScript(t *testing.T) {
 		require.NoError(t, err)
 
 		res, err := joinBatchBounded(ctx, batchsession.JoinBatchArgs{
-			BaseArgs: batchsession.BaseArgs{
 				BoardingUtxos: []clientlib.Utxo{
 					{
 						Outpoint:   boarding.Outpoint,
@@ -202,7 +203,6 @@ func TestArkadeScript(t *testing.T) {
 					},
 				},
 				Outputs: []clientlib.Receiver{aliceReceiver},
-			},
 			TreeSigners:  []tree.SignerSession{treeSigner},
 			IntentId:     intentId,
 			Client:       aliceClient,
@@ -214,6 +214,78 @@ func TestArkadeScript(t *testing.T) {
 		require.Len(t, res.VtxoOutputs, 1)
 
 		waitForVtxosInIndexer(t, alice, res.VtxoOutputs...)
+	})
+
+	t.Run("boarding through a condition leaf", func(t *testing.T) {
+		preimage := make([]byte, 32)
+		_, err := rand.Read(preimage)
+		require.NoError(t, err)
+		hash := sha256.Sum256(preimage)
+		condition, err := txscript.NewScriptBuilder().
+			AddOp(txscript.OP_SHA256).
+			AddData(hash[:]).
+			AddOp(txscript.OP_EQUAL).
+			Script()
+		require.NoError(t, err)
+
+		for _, tc := range []struct {
+			name  string
+			owner clientlib.Identity
+			keys  []*btcec.PublicKey
+		}{
+			{"with owner", bob, []*btcec.PublicKey{bobPubkey, arkadeKey}},
+			{"signer alone", nil, []*btcec.PublicKey{arkadeKey}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				boarding := fundArkadeBoarding(
+					t,
+					script.TapscriptsVtxoScript{Closures: []script.Closure{
+						&script.ConditionMultisigClosure{
+							Condition:       condition,
+							MultisigClosure: script.MultisigClosure{PubKeys: tc.keys},
+						},
+						bobExit(serverParams.BoardingExitDelay),
+					}},
+					arkadeScript,
+					amount,
+				)
+				boarding.condition = wire.TxWitness{preimage}
+
+				treeSigner, err := tree.NewVtxoTreeSigner()
+				require.NoError(t, err)
+				message := registerMessage(t, treeSigner)
+				proof := boarding.intentProof(t, message, aliceOutput)
+				if tc.owner != nil {
+					proof, err = tc.owner.SignTransaction(ctx, proof, nil)
+					require.NoError(t, err)
+				}
+				intentId, err := aliceClient.RegisterIntent(ctx, proof, message)
+				require.NoError(t, err)
+
+				res, err := joinBatchBounded(ctx, batchsession.JoinBatchArgs{
+					BaseArgs: batchsession.BaseArgs{
+						BoardingUtxos: []clientlib.Utxo{
+							{
+								Outpoint:   boarding.Outpoint,
+								Amount:     amount,
+								Tapscripts: boarding.Tapscripts,
+							},
+						},
+						Outputs: []clientlib.Receiver{aliceReceiver},
+					},
+					TreeSigners:  []tree.SignerSession{treeSigner},
+					IntentId:     intentId,
+					Client:       aliceClient,
+					ServerParams: *serverParams,
+				}, batchsession.WithHandler(newArkadeBatchHandler(
+					t, serverParams, aliceClient, intentId, treeSigner, tc.owner, boarding,
+				)))
+				require.NoError(t, err)
+				require.Len(t, res.VtxoOutputs, 1)
+
+				waitForVtxosInIndexer(t, alice, res.VtxoOutputs...)
+			})
+		}
 	})
 
 	// nobody owns the vtxo: anyone can spend it, anyone can finalize a spend
@@ -409,6 +481,7 @@ type arkadeVtxo struct {
 	leaf     *psbt.TaprootTapLeafScript
 	pkScript []byte
 	boarding bool
+	condition wire.TxWitness
 }
 
 func newArkadeVtxo(
@@ -484,6 +557,10 @@ func (v arkadeVtxo) arkTx(
 			arkPtx, 0, txutils.ArkadeTweakField, v.revealed,
 		))
 	}
+	require.NoError(t, v.setCondition(arkPtx, 0))
+	for _, ptx := range checkpointPtxs {
+		require.NoError(t, v.setCondition(ptx, 0))
+	}
 
 	arkTx, err := arkPtx.B64Encode()
 	require.NoError(t, err)
@@ -512,6 +589,8 @@ func (v arkadeVtxo) intentProof(t *testing.T, message string, outputs ...*wire.T
 	require.NoError(t, txutils.SetArkPsbtField(
 		&proof.Packet, 1, txutils.VtxoTaprootTreeField, txutils.TapTree(v.Tapscripts),
 	))
+	require.NoError(t, v.setCondition(&proof.Packet, 0))
+	require.NoError(t, v.setCondition(&proof.Packet, 1))
 	if v.arkadeScript != nil {
 		proof.UnsignedTx.AddTxOut(v.packetOutput(t, 1))
 		proof.Outputs = append(proof.Outputs, psbt.POutput{})
@@ -520,6 +599,13 @@ func (v arkadeVtxo) intentProof(t *testing.T, message string, outputs ...*wire.T
 	b64, err := proof.B64Encode()
 	require.NoError(t, err)
 	return b64
+}
+
+func (v arkadeVtxo) setCondition(ptx *psbt.Packet, i int) error {
+	if v.condition == nil {
+		return nil
+	}
+	return txutils.SetArkPsbtField(ptx, i, txutils.ConditionWitnessField, v.condition)
 }
 
 func (v arkadeVtxo) packetOutput(t *testing.T, vin uint16) *wire.TxOut {
@@ -619,7 +705,6 @@ func registerMessage(t *testing.T, treeSigner tree.SignerSession) string {
 	return message
 }
 
-// arkadeBatchHandler settles an arkade vtxo or boarding utxo: the owner signs
 // the forfeit or the commitment tx input, arkd adds the signer signatures.
 type arkadeBatchHandler struct {
 	*delegateBatchEventsHandler
@@ -673,15 +758,19 @@ func (h *arkadeBatchHandler) OnBatchFinalization(
 				commitmentPtx.Inputs[i].TaprootLeafScript = []*psbt.TaprootTapLeafScript{
 					h.vtxo.leaf,
 				}
+				if err := h.vtxo.setCondition(commitmentPtx, i); err != nil {
+					return nil, err
+				}
 			}
 		}
-		b64, err := commitmentPtx.B64Encode()
+		signed, err := commitmentPtx.B64Encode()
 		if err != nil {
 			return nil, err
 		}
-		signed, err := h.owner.SignTransaction(ctx, b64, nil)
-		if err != nil {
-			return nil, err
+		if h.owner != nil {
+			if signed, err = h.owner.SignTransaction(ctx, signed, nil); err != nil {
+				return nil, err
+			}
 		}
 		return nil, h.client.SubmitSignedForfeitTxs(ctx, nil, signed)
 	}
@@ -713,13 +802,17 @@ func (h *arkadeBatchHandler) OnBatchFinalization(
 		return nil, err
 	}
 	forfeitPtx.Inputs[0].TaprootLeafScript = []*psbt.TaprootTapLeafScript{h.vtxo.leaf}
-	b64, err := forfeitPtx.B64Encode()
+	if err := h.vtxo.setCondition(forfeitPtx, 0); err != nil {
+		return nil, err
+	}
+	signed, err := forfeitPtx.B64Encode()
 	if err != nil {
 		return nil, err
 	}
-	signed, err := h.owner.SignTransaction(ctx, b64, nil)
-	if err != nil {
-		return nil, err
+	if h.owner != nil {
+		if signed, err = h.owner.SignTransaction(ctx, signed, nil); err != nil {
+			return nil, err
+		}
 	}
 	return []string{signed}, h.client.SubmitSignedForfeitTxs(ctx, []string{signed}, "")
 }

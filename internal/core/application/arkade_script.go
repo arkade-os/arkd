@@ -116,8 +116,13 @@ func tweakedBoardingInputs(
 		if _, ok := signed[uint32(i)]; ok || !arkadeOnly {
 			continue
 		}
+		witness, err := txutils.GetArkPsbtConditionWitness(ptx, i)
+		if err != nil {
+			return err
+		}
 		signed[uint32(i)] = ports.SignedBoardingInput{
-			LeafScript: ptx.Inputs[i].TaprootLeafScript[0],
+			LeafScript:       ptx.Inputs[i].TaprootLeafScript[0],
+			ConditionWitness: witness,
 		}
 	}
 	return nil

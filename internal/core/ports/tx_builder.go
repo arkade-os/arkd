@@ -7,6 +7,7 @@ import (
 	"github.com/arkade-os/arkd/pkg/ark-lib/tree"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/psbt/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 )
 
 type Input struct {
@@ -39,8 +40,9 @@ type ValidForfeitTx struct {
 }
 
 type SignedBoardingInput struct {
-	Signatures []*psbt.TaprootScriptSpendSig
-	LeafScript *psbt.TaprootTapLeafScript
+	Signatures       []*psbt.TaprootScriptSpendSig
+	LeafScript       *psbt.TaprootTapLeafScript
+	ConditionWitness wire.TxWitness
 }
 
 type TxBuilder interface {

@@ -1,6 +1,7 @@
 package redislivestore
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -9,8 +10,10 @@ import (
 	"time"
 
 	"github.com/arkade-os/arkd/internal/core/ports"
+	"github.com/arkade-os/arkd/pkg/ark-lib/txutils"
 	"github.com/btcsuite/btcd/psbt/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -69,7 +72,11 @@ func (b *boardingInputsStore) AddSignatures(
 
 	for inIndex, sig := range inputSigs {
 		field := fmt.Sprintf("%d", inIndex)
-		value, err := newSigsDTO(sig).serialize()
+		dto, err := newSigsDTO(sig)
+		if err != nil {
+			return err
+		}
+		value, err := dto.serialize()
 		if err != nil {
 			return err
 		}
@@ -138,11 +145,12 @@ type leafScriptDTO struct {
 }
 
 type sigsDTO struct {
-	Signatures []sigDTO      `json:"signatures"`
-	LeafScript leafScriptDTO `json:"leafScript"`
+	Signatures       []sigDTO      `json:"signatures"`
+	LeafScript       leafScriptDTO `json:"leafScript"`
+	ConditionWitness string        `json:"conditionWitness,omitempty"`
 }
 
-func newSigsDTO(in ports.SignedBoardingInput) sigsDTO {
+func newSigsDTO(in ports.SignedBoardingInput) (sigsDTO, error) {
 	sigs := make([]sigDTO, 0, len(in.Signatures))
 	for _, s := range in.Signatures {
 		sigs = append(sigs, sigDTO{
@@ -160,10 +168,19 @@ func newSigsDTO(in ports.SignedBoardingInput) sigsDTO {
 			LeafVersion:  uint32(in.LeafScript.LeafVersion),
 		}
 	}
-	return sigsDTO{
-		Signatures: sigs,
-		LeafScript: leafScript,
+	var witness string
+	if len(in.ConditionWitness) > 0 {
+		var buf bytes.Buffer
+		if err := psbt.WriteTxWitness(&buf, in.ConditionWitness); err != nil {
+			return sigsDTO{}, err
+		}
+		witness = hex.EncodeToString(buf.Bytes())
 	}
+	return sigsDTO{
+		Signatures:       sigs,
+		LeafScript:       leafScript,
+		ConditionWitness: witness,
+	}, nil
 }
 
 func (s sigsDTO) serialize() ([]byte, error) {
@@ -204,6 +221,16 @@ func (s sigsDTO) deserialize(buf []byte) (*ports.SignedBoardingInput, error) {
 	if err != nil {
 		return nil, err
 	}
+	var witness wire.TxWitness
+	if s.ConditionWitness != "" {
+		raw, err := hex.DecodeString(s.ConditionWitness)
+		if err != nil {
+			return nil, err
+		}
+		if witness, err = txutils.ReadTxWitness(raw); err != nil {
+			return nil, err
+		}
+	}
 	return &ports.SignedBoardingInput{
 		Signatures: sigs,
 		LeafScript: &psbt.TaprootTapLeafScript{
@@ -211,5 +238,6 @@ func (s sigsDTO) deserialize(buf []byte) (*ports.SignedBoardingInput, error) {
 			Script:       script,
 			LeafVersion:  txscript.TapscriptLeafVersion(s.LeafScript.LeafVersion),
 		},
+		ConditionWitness: witness,
 	}, nil
 }

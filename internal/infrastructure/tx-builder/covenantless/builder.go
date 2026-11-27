@@ -1156,9 +1156,14 @@ func (b *txBuilder) VerifyBoardingTapscriptSigs(
 	m := make(map[uint32]ports.SignedBoardingInput)
 	for _, inIndex := range ins {
 		in := ptx.Inputs[inIndex]
+		witness, err := txutils.GetArkPsbtConditionWitness(ptx, inIndex)
+		if err != nil {
+			return nil, err
+		}
 		m[uint32(inIndex)] = ports.SignedBoardingInput{
-			Signatures: in.TaprootScriptSpendSig,
-			LeafScript: in.TaprootLeafScript[0],
+			Signatures:       in.TaprootScriptSpendSig,
+			LeafScript:       in.TaprootLeafScript[0],
+			ConditionWitness: witness,
 		}
 	}
 	return m, nil

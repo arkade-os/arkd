@@ -4333,6 +4333,17 @@ func (s *service) finalizeRound(roundId string, roundTiming roundTiming, setting
 			commitmentTx.Inputs[inIndex].TaprootLeafScript = []*psbt.TaprootTapLeafScript{
 				sig.LeafScript,
 			}
+			if len(sig.ConditionWitness) <= 0 {
+				continue
+			}
+			if err := txutils.SetArkPsbtField(
+				commitmentTx, int(inIndex), txutils.ConditionWitnessField, sig.ConditionWitness,
+			); err != nil {
+				changes = round.Fail(errors.INTERNAL_ERROR.New(
+					"failed to set condition witness of boarding input %d: %s", inIndex, err,
+				))
+				return
+			}
 		}
 
 		// Update the commitment tx stored in cache
