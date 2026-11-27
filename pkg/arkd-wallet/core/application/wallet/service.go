@@ -444,9 +444,9 @@ func (w *wallet) selectCoins(
 		return nil, 0, err
 	}
 
-	// txCache caches txid -> is TRUC (v3) tx, to spare calls to nbxplorer for utxos of the
-	// same unconfirmed tx.
-	txCache := make(map[string]bool)
+	// spendableTxs caches whether the outputs of an unconfirmed tx can be safely spent, to spare
+	// calls to nbxplorer for utxos of the same tx.
+	spendableTxs := make(map[string]bool)
 	availableUtxos := make([]coinset.Coin, 0, len(mainAccountUtxos))
 	for _, utxo := range mainAccountUtxos {
 		if confirmedOnly && utxo.Confirmations < 1 {
@@ -454,7 +454,7 @@ func (w *wallet) selectCoins(
 		}
 		if utxo.Confirmations == 0 {
 			txid := utxo.Hash.String()
-			if _, ok := txCache[txid]; !ok {
+			if _, ok := spendableTxs[txid]; !ok {
 				details, err := w.Nbxplorer.GetTransaction(ctx, txid)
 				if err != nil {
 					log.WithError(err).Warnf(
@@ -473,13 +473,13 @@ func (w *wallet) selectCoins(
 					)
 					continue
 				}
-				txCache[txid] = tx.Version == 3
+				// Exclude unconfirmed utxos of TRUC (v3) txs, like the parent and the child of a
+				// CPFP package: a TRUC parent can have only one unconfirmed child, the anchor bump,
+				// and a TRUC child can have no unconfirmed descendants. Such coins can be spent
+				// only once confirmed.
+				spendableTxs[txid] = tx.Version != 3 && w.isSignedByWallet(ctx, tx)
 			}
-			// Exclude unconfirmed utxos of TRUC (v3) txs, like the parent and the child of a CPFP
-			// package: a TRUC parent can have only one unconfirmed child, the anchor bump, and a
-			// TRUC child can have no unconfirmed descendants. Such coins can be spent only once
-			// confirmed.
-			if isTruc := txCache[txid]; isTruc {
+			if !spendableTxs[txid] {
 				continue
 			}
 		}
@@ -511,6 +511,33 @@ func (w *wallet) selectCoins(
 	}
 
 	return selectedUtxos, totalValue, nil
+}
+
+func (w *wallet) isSignedByWallet(ctx context.Context, tx *wire.MsgTx) bool {
+	for _, in := range tx.TxIn {
+		if !isTaprootKeySpend(in) {
+			continue
+		}
+		prevout := in.PreviousOutPoint
+		details, err := w.Nbxplorer.GetTransaction(ctx, prevout.Hash.String())
+		if err != nil {
+			continue
+		}
+		prevTx := &wire.MsgTx{}
+		if err := prevTx.Deserialize(hex.NewDecoder(strings.NewReader(details.Hex))); err != nil {
+			continue
+		}
+		if int(prevout.Index) >= len(prevTx.TxOut) {
+			continue
+		}
+		script := hex.EncodeToString(prevTx.TxOut[prevout.Index].PkScript)
+		if _, err := w.Nbxplorer.GetScriptPubKeyDetails(
+			ctx, w.keyMgr.mainAccountDerivationScheme, script,
+		); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 // selectCoinsForWithdraw selects main-account UTXOs to fund a withdrawal of
@@ -1146,4 +1173,12 @@ func (w *wallet) getBalance(ctx context.Context, derivationScheme string) (uint6
 	}
 
 	return available, locked, nil
+}
+
+func isTaprootKeySpend(in *wire.TxIn) bool {
+	if len(in.Witness) != 1 {
+		return false
+	}
+	_, _, err := script.ParseTaprootSignature(in.Witness[0])
+	return err == nil
 }
