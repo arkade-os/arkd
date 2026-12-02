@@ -177,7 +177,8 @@
           # =======
           # 2026-11-17: 747719b v0.9.27-rc.5 (genesis)
           # 2026-11-23: 25b9f6a v0.9.27-rc.7
-          ENCLAVE_PREVIOUS_PCR0 = "25b9f6a36e50642941688e79da71da3481c3c02a792dd2eb60ca347d54345c6cdfeca6a315bfe007c6215b3336530408";
+          # 2026-12-02: 2ac7403 v0.9.28-dev
+          ENCLAVE_PREVIOUS_PCR0 = "2ac74030edadf741541aad1e93d2d97d6b49c5a6736e079074a61eb1e661a36255c3ecbeb04f5bb2d97237756c955ec4";
           ENCLAVE_DEV = "false";
           ENCLAVE_METRICS = "true";
           ENCLAVE_MIGRATION_COOLDOWN = "30m";
@@ -205,7 +206,7 @@
               value = [
                 # 2026-06-15, v0.9.9: Deprecated arkd key
                 "03fa73c6e4876ffb2dfc961d763cca9abc73d4b88efcb8f5e7ff92dc55e9aa553d:1782000000"
-                # 2026-11-27, v0.9.27-dev (pending): Standalone emulator key
+                # 2026-11-27, v0.9.28-dev: Standalone emulator key
                 "03f823b9b2febc81f4af967e77aed2f541cbd3397c6d8f5a72e32eb7b471af889a"
               ];
             }
