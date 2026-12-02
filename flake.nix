@@ -109,7 +109,7 @@
               type = "publicKey";
               value = [
                 # 2026-07-04, v0.9.9: Deprecated arkd key
-                "022b74c2011af089c849383ee527c72325de52df6a788428b68d49e9174053aaba"
+                "022b74c2011af089c849383ee527c72325de52df6a788428b68d49e9174053aaba:1783159200"
               ];
             }
           ];
@@ -154,7 +154,7 @@
               type = "publicKey";
               value = [
                 # 2026-06-17, v0.9.9: Deprecated arkd key
-                "03fa73c6e4876ffb2dfc961d763cca9abc73d4b88efcb8f5e7ff92dc55e9aa553d"
+                "03fa73c6e4876ffb2dfc961d763cca9abc73d4b88efcb8f5e7ff92dc55e9aa553d:1781654400"
               ];
             }
           ];
@@ -204,7 +204,7 @@
               type = "publicKey";
               value = [
                 # 2026-06-15, v0.9.9: Deprecated arkd key
-                "03fa73c6e4876ffb2dfc961d763cca9abc73d4b88efcb8f5e7ff92dc55e9aa553d"
+                "03fa73c6e4876ffb2dfc961d763cca9abc73d4b88efcb8f5e7ff92dc55e9aa553d:1782000000"
                 # 2026-11-27, v0.9.27-dev (pending): Standalone emulator key
                 "03f823b9b2febc81f4af967e77aed2f541cbd3397c6d8f5a72e32eb7b471af889a"
               ];
