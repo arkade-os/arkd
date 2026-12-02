@@ -1199,6 +1199,49 @@ func TestSubmitOffchainTx(t *testing.T) {
 				})
 			}
 		})
+		t.Run("accepted ark tx keeps only the fields of the rebuilt one", func(t *testing.T) {
+			tx := newTestOneShotTx(t, 1)
+			ptx, err := psbt.NewFromRawBytes(strings.NewReader(tx.arkTx), true)
+			require.NoError(t, err)
+			tweak := bytes.Repeat([]byte{0x42}, 32)
+			require.NoError(t, txutils.SetArkPsbtField(
+				ptx, 0, txutils.ArkadeTweakField, [][]byte{tweak},
+			))
+			junk := &psbt.Unknown{Key: []byte{0xfc, 0x01}, Value: []byte{0x02}}
+			ptx.Inputs[0].Unknowns = append(ptx.Inputs[0].Unknowns, junk)
+			leaf := ptx.Inputs[0].TaprootLeafScript[0]
+			ptx.Inputs[0].TaprootLeafScript = append(
+				ptx.Inputs[0].TaprootLeafScript, &psbt.TaprootTapLeafScript{
+					ControlBlock: append(bytes.Clone(leaf.ControlBlock), tweak...),
+					Script:       leaf.Script,
+					LeafVersion:  leaf.LeafVersion,
+				},
+			)
+			ptx.Inputs[0].TaprootBip32Derivation = []*psbt.TaprootBip32Derivation{{
+				XOnlyPubKey: schnorr.SerializePubKey(tx.ownerPrv.PubKey()),
+			}}
+			arkTx, err := ptx.B64Encode()
+			require.NoError(t, err)
+
+			resp, appErr := tx.svc.SubmitOffchainTx(t.Context(), tx.signedCheckpoints, arkTx)
+			require.NoError(t, appErr)
+			requireOneShotFinalized(t, tx, resp)
+
+			accepted := acceptedOffchainTxEvent(t, tx.events)
+			require.Equal(t, resp.FinalArkTx, accepted.FinalArkTx)
+			finalPtx, err := psbt.NewFromRawBytes(strings.NewReader(accepted.FinalArkTx), true)
+			require.NoError(t, err)
+			in := finalPtx.Inputs[0]
+			require.Len(t, in.TaprootLeafScript, 1)
+			require.Empty(t, in.TaprootBip32Derivation)
+			require.NotContains(t, in.Unknowns, junk)
+			tweaks, err := txutils.GetArkPsbtFields(finalPtx, 0, txutils.ArkadeTweakField)
+			require.NoError(t, err)
+			require.Equal(t, [][][]byte{{tweak}}, tweaks)
+			valid, _, err := tx.svc.builder.VerifyVtxoTapscriptSigs(accepted.FinalArkTx, true)
+			require.NoError(t, err)
+			require.True(t, valid)
+		})
 	})
 
 	t.Run("invalid", func(t *testing.T) {
@@ -3008,6 +3051,19 @@ func savedOffchainTxEvents(t *testing.T, events *mockedEventRepo) []domain.Event
 		types = append(types, event.GetType())
 	}
 	return types
+}
+
+func acceptedOffchainTxEvent(t *testing.T, events *mockedEventRepo) domain.OffchainTxAccepted {
+	t.Helper()
+	for _, call := range events.Calls {
+		for _, event := range call.Arguments.Get(3).([]domain.Event) {
+			if accepted, ok := event.(domain.OffchainTxAccepted); ok {
+				return accepted
+			}
+		}
+	}
+	require.FailNow(t, "no accepted offchain tx event saved")
+	return domain.OffchainTxAccepted{}
 }
 
 // requireOneShotFinalized asserts a one-shot submission finalized: checkpoints

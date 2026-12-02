@@ -1262,17 +1262,27 @@ func (s *service) SubmitOffchainTx(
 			checkpointPsbt := checkpointPsbts[in.PreviousOutPoint.Hash.String()]
 			prevouts[inputIndex] = checkpointPsbt.UnsignedTx.TxIn[0].PreviousOutPoint
 		}
-		if err := s.setPrevArkTxs(ctx, arkPtx, prevouts); err != nil {
+		if err := s.setPrevArkTxs(ctx, rebuiltArkTx, prevouts); err != nil {
 			log.WithError(err).Error("failed to set prev ark txs on ark tx")
 			return nil, errors.INTERNAL_ERROR.New("something went wrong")
 		}
-		if signedArkTx, err = arkPtx.B64Encode(); err != nil {
-			return nil, errors.INTERNAL_ERROR.New("failed to encode ark tx: %w", err)
+	}
+	for i, in := range arkPtx.Inputs {
+		rebuiltIn := &rebuiltArkTx.Inputs[i]
+		rebuiltIn.TaprootScriptSpendSig = in.TaprootScriptSpendSig
+		for _, unknown := range in.Unknowns {
+			if tweaks, _ := txutils.ArkadeTweakField.Decode(unknown); tweaks != nil {
+				rebuiltIn.Unknowns = append(rebuiltIn.Unknowns, unknown)
+			}
 		}
 	}
+	unsignedRebuiltArkTx, err := rebuiltArkTx.B64Encode()
+	if err != nil {
+		return nil, errors.INTERNAL_ERROR.New("failed to encode ark tx: %w", err)
+	}
 
-	fullySignedArkTx, signedRebuiltCheckpointTxs, err := s.signer.SignOffchainTx(
-		ctx, signedArkTx, unsignedRebuiltCheckpointTxs, vtxoExpiries,
+	finalArkTx, signedRebuiltCheckpointTxs, err := s.signer.SignOffchainTx(
+		ctx, unsignedRebuiltArkTx, unsignedRebuiltCheckpointTxs, vtxoExpiries,
 	)
 	if err != nil {
 		if appErr, ok := err.(errors.Error); ok {
@@ -1290,8 +1300,16 @@ func (s *service) SubmitOffchainTx(
 		)
 	}
 
+	finalArkPtx, err := psbt.NewFromRawBytes(strings.NewReader(finalArkTx), true)
+	if err != nil {
+		return nil, errors.INTERNAL_ERROR.New("failed to parse ark tx: %w", err).
+			WithMetadata(map[string]any{
+				"ark_tx": finalArkTx,
+			})
+	}
+
 	// all signatures are required now that the signer signed
-	if valid, _, err := s.builder.VerifyVtxoTapscriptSigs(fullySignedArkTx, true); err != nil {
+	if valid, _, err := s.builder.VerifyVtxoTapscriptSigs(finalArkTx, true); err != nil {
 		return nil, errors.INVALID_SIGNATURE.Wrap(err).
 			WithMetadata(errors.InvalidSignatureMetadata{Tx: signedArkTx})
 	} else if !valid {
@@ -1299,15 +1317,7 @@ func (s *service) SubmitOffchainTx(
 			WithMetadata(errors.InvalidSignatureMetadata{Tx: signedArkTx})
 	}
 
-	fullySignedArkPtx, err := psbt.NewFromRawBytes(strings.NewReader(fullySignedArkTx), true)
-	if err != nil {
-		return nil, errors.INTERNAL_ERROR.New("failed to parse ark tx: %w", err).
-			WithMetadata(map[string]any{
-				"ark_tx": fullySignedArkTx,
-			})
-	}
-
-	txHex, err := txsigner.ExtractFinalizedTx(fullySignedArkPtx)
+	txHex, err := txsigner.ExtractFinalizedTx(finalArkPtx)
 	if err != nil {
 		return nil, errors.INTERNAL_ERROR.New("something went wrong").
 			WithInternalCause(fmt.Errorf("failed to finalize and extract: %w", err))
@@ -1357,7 +1367,7 @@ func (s *service) SubmitOffchainTx(
 	sort.Strings(parentMarkerIDs)
 
 	change, err := offchainTx.Accept(
-		fullySignedArkTx, signedCheckpointTxsMap,
+		finalArkTx, signedCheckpointTxsMap,
 		commitmentTxsByCheckpointTxid, rootCommitmentTxid, expiration,
 		newDepth, parentMarkerIDs,
 	)
@@ -1498,7 +1508,7 @@ func (s *service) SubmitOffchainTx(
 
 	return &AcceptedOffchainTx{
 		TxId:                txid,
-		FinalArkTx:          fullySignedArkTx,
+		FinalArkTx:          finalArkTx,
 		SignedCheckpointTxs: signedCheckpointTxs,
 	}, nil
 }
