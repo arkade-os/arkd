@@ -3,7 +3,7 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/d5cc6833999746cffdfe0598f7bc801a57b887a9";
-    enclave.url = "github:ArkLabsHQ/enclave/04c2caa9a9a01693f8210ef63f3146c8a8b8e62e"; # v0.1.0
+    enclave.url = "github:ArkLabsHQ/enclave/3a4a0c8dd0fb2d81ba42779f9c554c6dff1b8a09"; # v0.2.1
   };
 
   outputs =
