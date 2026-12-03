@@ -110,6 +110,8 @@
               value = [
                 # 2026-07-04, v0.9.9: Deprecated arkd key
                 "022b74c2011af089c849383ee527c72325de52df6a788428b68d49e9174053aaba:1783159200"
+                # 2026-12-03, v0.9.28: Standalone prod emulator key
+                "0239c196415da47b26456a101daaa12ba9e445bfe153197f1e2b750bf40e52092e"
               ];
             }
           ];
@@ -155,6 +157,8 @@
               value = [
                 # 2026-06-17, v0.9.9: Deprecated arkd key
                 "03fa73c6e4876ffb2dfc961d763cca9abc73d4b88efcb8f5e7ff92dc55e9aa553d:1781654400"
+                # 2026-12-03, v0.9.28: Standalone staging emulator key
+                "02f46d44d16e58f317cc81d5c7190c0769be9f7c565f8f93fbc2fa6d3bd32cb9c1"
               ];
             }
           ];
