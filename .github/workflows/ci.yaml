@@ -21,6 +21,9 @@ jobs:
   check:
     name: check
     runs-on: ${{ vars.CI_RUNNER_LABEL || 'ubuntu-latest' }}
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -67,15 +70,21 @@ jobs:
         if: github.event_name == 'pull_request'
         env:
           BASE_REF: ${{ github.base_ref }}
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           # Compare against the target branch using the local checkout. A remote
           # https input would make buf run its own unauthenticated git clone,
           # which cannot read this private repository.
           git fetch --no-tags origin "+refs/heads/$BASE_REF:refs/remotes/origin/$BASE_REF"
-          buf breaking --against ".git#ref=origin/$BASE_REF" \
+          if buf breaking --against ".git#ref=origin/$BASE_REF" \
             --path api-spec/protobuf/ark/v1/indexer.proto \
             --path api-spec/protobuf/ark/v1/service.proto \
-            --path api-spec/protobuf/signer
+            --path api-spec/protobuf/signer; then
+            exit 0
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.labels[].name' | grep -qxF 'proto breaking change' || exit 1
+          echo "::warning::buf breaking failed; ignored because of the 'proto breaking change' label"
 
   unit:
     name: unit
