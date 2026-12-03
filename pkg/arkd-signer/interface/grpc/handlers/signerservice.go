@@ -9,6 +9,7 @@ import (
 	"github.com/arkade-os/arkd/pkg/arkd-signer/core/application"
 	"github.com/arkade-os/emulator/pkg/emulator"
 	"github.com/btcsuite/btcd/psbt/v2"
+	log "github.com/sirupsen/logrus"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -58,7 +59,7 @@ func (h *signerHandler) SignOnchainTx(
 
 	signed, err := h.svc.SignOnchainTx(ctx, ptx)
 	if err != nil {
-		return nil, rejection(err)
+		return nil, serviceError(err)
 	}
 
 	b64, err := signed.B64Encode()
@@ -109,7 +110,7 @@ func (h *signerHandler) SignOffchainTx(
 		Checkpoints: checkpointPsbts,
 	}, data)
 	if err != nil {
-		return nil, rejection(err)
+		return nil, serviceError(err)
 	}
 
 	signedCheckpointTxs := make([]string, 0, len(checkpointPsbts))
@@ -150,7 +151,7 @@ func (h *signerHandler) SignIntent(
 
 	signedProof, err := h.svc.SignIntent(ctx, *intent, data)
 	if err != nil {
-		return nil, rejection(err)
+		return nil, serviceError(err)
 	}
 
 	encodedProof, err := signedProof.B64Encode()
@@ -197,7 +198,7 @@ func (h *signerHandler) SignBatchFinalization(
 
 	signed, err := h.svc.SignBatchFinalization(ctx, finalization)
 	if err != nil {
-		return nil, err
+		return nil, serviceError(err)
 	}
 
 	var signedCommitmentB64 string
@@ -223,10 +224,10 @@ func (h *signerHandler) SignBatchFinalization(
 	}, nil
 }
 
-// rejection drops the emulator's operation and txid: the caller knows what it submitted.
-func rejection(err error) error {
+func serviceError(err error) error {
 	if emulatorErr, ok := errors.AsType[*emulator.Error](err); ok {
-		err = emulatorErr.Err
+		log.WithError(err).Warn("emulator rejected the request")
+		return status.Error(codes.InvalidArgument, emulatorErr.Err.Error())
 	}
-	return status.Error(codes.InvalidArgument, err.Error())
+	return status.Error(codes.Internal, err.Error())
 }
