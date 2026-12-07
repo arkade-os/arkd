@@ -139,7 +139,7 @@ func (a *adminHandler) GetRounds(
 		return nil, status.Error(codes.InvalidArgument, "invalid before (must be >= 0)")
 	}
 
-	if startAfter >= startBefore {
+	if startBefore > 0 && startAfter >= startBefore {
 		return nil, status.Error(codes.InvalidArgument, "invalid range")
 	}
 
