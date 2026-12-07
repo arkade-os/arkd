@@ -211,6 +211,17 @@ jobs:
           if-no-files-found: error
           retention-days: ${{ startsWith(github.ref, 'refs/tags/v') && 5 || 1 }}
 
+  eif:
+    name: eif
+    needs: check
+    if: github.repository == 'ArkLabsHQ/arkd' && github.event_name == 'push'
+    uses: ArkLabsHQ/enclave/.github/workflows/eif-build.yml@04c2caa9a9a01693f8210ef63f3146c8a8b8e62e
+    with:
+      environments: '["mutinynet", "staging", "prod"]'
+      app_name: arkd-signer
+      version_flake_attr: arkd-signer
+      upload_images: ${{ startsWith(github.ref, 'refs/tags/v') }}
+
   integration-shard:
     name: integration (${{ matrix.shard }})
     needs: images
@@ -333,7 +344,7 @@ jobs:
 
   cleanup:
     name: cleanup
-    needs: [images, integration, trivy]
+    needs: [images, integration, trivy, eif]
     if: ${{ !startsWith(github.ref, 'refs/tags/v') && (cancelled() || !failure()) }}
     runs-on: ${{ vars.CI_RUNNER_LABEL || 'ubuntu-latest' }}
     steps:
@@ -343,8 +354,8 @@ jobs:
 
   publish:
     name: publish
-    needs: [binaries, unit, integration, trivy]
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [binaries, unit, integration, trivy, eif]
+    if: ${{ !failure() && !cancelled() && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ${{ vars.CI_RUNNER_LABEL || 'ubuntu-latest' }}
     permissions:
       contents: read
@@ -477,6 +488,35 @@ jobs:
             echo ""
             echo "Tags: \`$VERSION\`, \`$SHA_TAG\`. Prerelease: \`$PRERELEASE\`."
           } >> "$GITHUB_STEP_SUMMARY"
+
+  eif-publish:
+    name: eif-publish
+    needs: [eif, unit, integration, trivy]
+    if: github.repository == 'ArkLabsHQ/arkd' && startsWith(github.ref, 'refs/tags/v')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - environment: mutinynet
+            bucket: ark-mutinynet-esigner-enclave-images
+            role_arn_secret: AWS_EIF_PUBLISH_ROLE_ARN_MUTINYNET
+          - environment: staging
+            bucket: ark-staging-arkd-signer-enclave-images
+            role_arn_secret: AWS_EIF_PUBLISH_ROLE_ARN_STAGING
+          - environment: prod
+            bucket: ark-prod-arkd-signer-enclave-images
+            role_arn_secret: AWS_EIF_PUBLISH_ROLE_ARN_PROD
+    permissions:
+      id-token: write
+      contents: read
+    uses: ArkLabsHQ/enclave/.github/workflows/eif-publish.yml@04c2caa9a9a01693f8210ef63f3146c8a8b8e62e
+    with:
+      environment: ${{ matrix.environment }}
+      app_name: arkd-signer
+      bucket: ${{ matrix.bucket }}
+      region: eu-central-1
+    secrets:
+      role_arn: ${{ secrets[matrix.role_arn_secret] }}
 
   release:
     name: release
