@@ -1,15 +1,68 @@
 package handlers
 
 import (
+	"context"
 	"math"
 	"testing"
 	"time"
 
 	arkv1 "github.com/arkade-os/arkd/api-spec/protobuf/gen/ark/v1"
+	"github.com/arkade-os/arkd/internal/core/application"
+	"github.com/arkade-os/arkd/internal/core/domain"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
+
+func TestGetRounds(t *testing.T) {
+	t.Run("valid", func(t *testing.T) {
+		for _, tt := range []struct {
+			name          string
+			after, before int64
+		}{
+			{"after only", 100, 0},
+			{"before only", 0, 200},
+			{"both bounds", 100, 200},
+			{"no bounds", 0, 0},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				svc := &mockRoundsAdminService{}
+				handler := NewAdminHandler(svc, nil, nil, "", "")
+				req := &arkv1.GetRoundsRequest{After: tt.after, Before: tt.before}
+
+				resp, err := handler.GetRounds(t.Context(), req)
+				require.NoError(t, err)
+				require.Equal(t, tt.after, svc.after)
+				require.Equal(t, tt.before, svc.before)
+				require.Len(t, resp.GetSummaries(), 1)
+				require.Equal(t, "round-1", resp.GetSummaries()[0].GetRoundId())
+			})
+		}
+	})
+
+	t.Run("invalid", func(t *testing.T) {
+		for _, tt := range []struct {
+			name          string
+			after, before int64
+			wantMessage   string
+		}{
+			{"reversed bounds", 200, 100, "invalid range"},
+			{"equal bounds", 100, 100, "invalid range"},
+			{"negative after", -1, 200, "invalid after (must be >= 0)"},
+			{"negative before", 100, -1, "invalid before (must be >= 0)"},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				handler := NewAdminHandler(nil, nil, nil, "", "")
+				req := &arkv1.GetRoundsRequest{After: tt.after, Before: tt.before}
+
+				resp, err := handler.GetRounds(t.Context(), req)
+				require.Nil(t, resp)
+				require.Equal(t, codes.InvalidArgument, status.Code(err))
+				require.Equal(t, tt.wantMessage, status.Convert(err).Message())
+			})
+		}
+	})
+}
 
 func TestParseSettingsFinalizationLockTTL(t *testing.T) {
 	for _, seconds := range []int64{-1, 0, math.MaxInt64/int64(time.Second) + 1, math.MaxInt64} {
@@ -108,4 +161,17 @@ func TestRevokeTokensRequiresFilter(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, codes.InvalidArgument, st.Code())
 	require.Contains(t, st.Message(), "at least one filter")
+}
+
+type mockRoundsAdminService struct {
+	application.AdminService
+	after, before int64
+}
+
+func (m *mockRoundsAdminService) GetRounds(
+	_ context.Context, after, before int64, _, _, _ bool, _ int64,
+) ([]domain.RoundSummary, error) {
+	m.after = after
+	m.before = before
+	return []domain.RoundSummary{{RoundId: "round-1"}}, nil
 }
