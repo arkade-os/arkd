@@ -15,6 +15,8 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	grpchealth "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/stats"
+	grpcotel "google.golang.org/grpc/stats/opentelemetry"
 )
 
 type service struct {
@@ -32,6 +34,10 @@ func (s *service) Start() error {
 		grpc.Creds(insecure.NewCredentials()),
 		interceptors.UnaryInterceptor(),
 		interceptors.StreamInterceptor(),
+		grpcotel.ServerOption(grpcotel.Options{MetricsOptions: grpcotel.MetricsOptions{
+			MeterProvider: s.cfg.MeterProvider,
+			Metrics:       stats.NewMetricSet(grpcotel.ServerCallDurationMetricName),
+		}}),
 	)
 	signerv1.RegisterSignerServiceServer(
 		grpcSrv, handlers.NewSignerHandler(s.cfg.SignerSvc),

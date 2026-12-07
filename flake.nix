@@ -54,7 +54,7 @@
         # set the value temporarily, on a local environment, to `lib.fakeHash` and run:
         # `nix build .#arkd-signer`. Then copy the output hash after "got:" to the `vendorHash` value
         # below.
-        vendorHash = "sha256-J5hXx280Dgaz5RBEnhs05Joe8sAVMMpQwCmvO7EJPuA=";
+        vendorHash = "sha256-WuCrOoC2PCcHclrIrvRYTSaFo2mWzzFvnkeSR4rytcw=";
 
         env.CGO_ENABLED = "0";
         ldflags = [
@@ -80,7 +80,7 @@
           "ARKD_SIGNER_LOG_LEVEL"
           "ARKD_SIGNER_EMULATOR_COMPUTE_LIMITS"
         ];
-        env = {
+        env = rec {
           ENCLAVE_NAMESPACE = "ark/prod";
           ENCLAVE_APP_NAME = "arkd-signer";
           # HISTORY
@@ -117,6 +117,7 @@
           ];
           ARKD_SIGNER_PORT = "6061";
           ARKD_SIGNER_LOG_LEVEL = "5";
+          ARKD_SIGNER_OTEL_ENVIRONMENT = ENCLAVE_NAMESPACE;
         };
       };
 
@@ -127,7 +128,7 @@
           "ARKD_SIGNER_LOG_LEVEL"
           "ARKD_SIGNER_EMULATOR_COMPUTE_LIMITS"
         ];
-        env = {
+        env = rec {
           ENCLAVE_NAMESPACE = "ark/staging";
           ENCLAVE_APP_NAME = "arkd-signer";
           # HISTORY
@@ -164,6 +165,7 @@
           ];
           ARKD_SIGNER_PORT = "6061";
           ARKD_SIGNER_LOG_LEVEL = "5";
+          ARKD_SIGNER_OTEL_ENVIRONMENT = ENCLAVE_NAMESPACE;
         };
       };
 
@@ -174,7 +176,7 @@
           "ARKD_SIGNER_LOG_LEVEL"
           "ARKD_SIGNER_EMULATOR_COMPUTE_LIMITS"
         ];
-        env = {
+        env = rec {
           ENCLAVE_NAMESPACE = "ark/mutinynet";
           ENCLAVE_APP_NAME = "arkd-signer";
           # HISTORY
@@ -217,6 +219,7 @@
           ];
           ARKD_SIGNER_PORT = "6061";
           ARKD_SIGNER_LOG_LEVEL = "5";
+          ARKD_SIGNER_OTEL_ENVIRONMENT = ENCLAVE_NAMESPACE;
         };
       };
     in

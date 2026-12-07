@@ -2,6 +2,7 @@ package application
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"os"
@@ -23,16 +24,27 @@ import (
 
 const signFixturesFile = "testdata/sign_transaction.json"
 
+var keyRoles = map[string]signatures{
+	"current and deprecated keys both named":          {current: 1, deprecated: 1},
+	"closure naming the signer tweaked and untweaked": {current: 2},
+	"deprecated key tweaked by request":               {deprecated: 1},
+}
+
 func TestSignTransaction(t *testing.T) {
 	fix := loadSignFixtures(t)
-	svc := New(fixtureSignerKeys(t, fix.SignerKeys), nil)
+	svc := New(fixtureSignerKeys(t, fix.SignerKeys), nil, nil)
 
 	t.Run("valid", func(t *testing.T) {
 		for _, c := range fix.Valid {
 			t.Run(c.Name, func(t *testing.T) {
 				ptx := decodePSBT(t, c.Tx)
-				require.NoError(t, svc.signTransaction(ptx, fixtureRequests(t, ptx, c.Requests)))
+				signed, err := svc.signTransaction(ptx, fixtureRequests(t, ptx, c.Requests))
+				require.NoError(t, err)
 				assertSignatures(t, ptx, c.Signatures)
+				require.Equal(t, countSignatures(c.Signatures), signed.current+signed.deprecated)
+				if want, ok := keyRoles[c.Name]; ok {
+					require.Equal(t, want, signed)
+				}
 			})
 		}
 	})
@@ -41,7 +53,7 @@ func TestSignTransaction(t *testing.T) {
 		for _, c := range fix.Invalid {
 			t.Run(c.Name, func(t *testing.T) {
 				ptx := decodePSBT(t, c.Tx)
-				err := svc.signTransaction(ptx, fixtureRequests(t, ptx, c.Requests))
+				_, err := svc.signTransaction(ptx, fixtureRequests(t, ptx, c.Requests))
 				require.ErrorContains(t, err, c.ErrorContains)
 			})
 		}
@@ -50,7 +62,10 @@ func TestSignTransaction(t *testing.T) {
 
 func TestSignBatchFinalization(t *testing.T) {
 	fix := loadSignFixtures(t)
-	svc := New(fixtureSignerKeys(t, fix.SignerKeys), emulator.New(arkade.DefaultComputeLimits()))
+	recorder := &recordingRecorder{}
+	svc := New(
+		fixtureSignerKeys(t, fix.SignerKeys), emulator.New(arkade.DefaultComputeLimits()), recorder,
+	)
 	t.Cleanup(svc.Stop)
 	fixture := fix.Valid[0]
 
@@ -58,9 +73,19 @@ func TestSignBatchFinalization(t *testing.T) {
 		for _, tt := range []struct {
 			name           string
 			withCommitment bool
+			recorded       recordedSignatures
 		}{
-			{name: "forfeits only"},
-			{name: "commitment and forfeits", withCommitment: true},
+			{
+				name:     "forfeits only",
+				recorded: recordedSignatures{operation: OperationBatchFinalization, current: 1},
+			},
+			{
+				name:           "commitment and forfeits",
+				withCommitment: true,
+				recorded: recordedSignatures{
+					operation: OperationBatchFinalization, current: 2,
+				},
+			},
 		} {
 			t.Run(tt.name, func(t *testing.T) {
 				finalization := emulator.BatchFinalization{
@@ -79,6 +104,7 @@ func TestSignBatchFinalization(t *testing.T) {
 				}
 				require.Len(t, signed.Forfeits, 1)
 				assertSignatures(t, signed.Forfeits[0], fixture.Signatures)
+				require.Equal(t, tt.recorded, recorder.calls[len(recorder.calls)-1])
 			})
 		}
 	})
@@ -191,4 +217,27 @@ type signFixtureRequest struct {
 	InputIndex     int      `json:"inputIndex"`
 	ScriptHash     string   `json:"scriptHash"`
 	ClosurePubKeys []string `json:"closurePubKeys"`
+}
+
+func countSignatures(signatures map[string][]string) int {
+	n := 0
+	for _, keys := range signatures {
+		n += len(keys)
+	}
+	return n
+}
+
+type recordedSignatures struct {
+	operation           string
+	current, deprecated int
+}
+
+type recordingRecorder struct {
+	calls []recordedSignatures
+}
+
+func (r *recordingRecorder) RecordSignatures(
+	_ context.Context, operation string, current, deprecated int,
+) {
+	r.calls = append(r.calls, recordedSignatures{operation, current, deprecated})
 }

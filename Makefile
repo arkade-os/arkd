@@ -37,6 +37,9 @@ GOLANGCI_LINT ?= $(shell \
 	echo "docker run --rm -v $$(pwd):/app -w /app golangci/golangci-lint:v2.15.0 golangci-lint"; \
 )
 
+# Bump tag and digest together.
+NIX_IMAGE := nixos/nix:2.28.3@sha256:e623d73af9cac82d1b50784c83e0cf2a4b83bfd2cfe8d5b67809a2fc94e043ac
+
 ## buf: create local dockerized buf
 buf:
 	@if ! docker image inspect buf >/dev/null 2>&1; then \
@@ -268,3 +271,11 @@ test-pkg:
 vet:
 	@echo "Running code analysis..."
 	@go vet ./...
+
+nix-build-signer:
+	@docker run --rm --platform linux/amd64 -v arkd-nixos-store:/nix \
+		-v "$(shell pwd):/workspace" -w /workspace \
+		$(NIX_IMAGE) sh -c 'git config --global --add safe.directory /workspace && \
+		nix --extra-experimental-features "nix-command flakes" \
+		--option sandbox false --option filter-syscalls false \
+		build .#arkd-signer --print-build-logs --no-link'

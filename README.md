@@ -177,7 +177,7 @@ export ARKD_WALLET_NBXPLORER_URL=http://localhost:32838
 | `ARKD_SIGNER_DEPRECATED_KEYS` | Comma-separated old keys still accepted for signing, each as `<hexkey>[:<cutoff_unix_seconds>]` (sensitive) | -           |
 | `ARKD_SIGNER_PORT`            | Port to listen on                                                                 | `6061`      |
 | `ARKD_SIGNER_LOG_LEVEL`       | Logging level (0-6, where 6 is trace)                                             | `4` (info)  |
-| `ARKD_SIGNER_OTEL_COLLECTOR_ENDPOINT` | OTLP/HTTP collector that logs are exported to, as `host:port` (TLS), `https://host:port` or `http://host:port` (plain HTTP). | - (log export disabled) |
+| `ARKD_SIGNER_OTEL_COLLECTOR_ENDPOINT` | OTLP/HTTP collector that logs (`/v1/logs`) and metrics (`/v1/metrics`) are exported to, as `host:port` (TLS), `https://host:port` or `http://host:port` (plain HTTP). | - (telemetry disabled) |
 | `ARKD_SIGNER_OTEL_TOKEN`      | Bearer token for the collector in `ARKD_SIGNER_OTEL_COLLECTOR_ENDPOINT` (optional, sensitive). | -           |
 | `ARKD_SIGNER_OTEL_SERVICE_NAME` | `service.name` on exported telemetry                                            | `arkd-signer` |
 | `ARKD_SIGNER_OTEL_ENVIRONMENT` | `deployment.environment` on exported telemetry (omitted when unset)              | -           |

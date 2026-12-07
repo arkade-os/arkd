@@ -2,6 +2,7 @@ package telemetry
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -10,10 +11,13 @@ import (
 	"sync"
 
 	log "github.com/sirupsen/logrus"
+	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp"
+	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
 	"go.opentelemetry.io/otel/log/global"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/resource"
 	semconv "go.opentelemetry.io/otel/semconv/v1.26.0"
 )
@@ -24,8 +28,9 @@ const (
 	otelServiceNameEnv = "ARKD_SIGNER_OTEL_SERVICE_NAME"
 	otelEnvironmentEnv = "ARKD_SIGNER_OTEL_ENVIRONMENT"
 
-	defaultServiceName     = "arkd-signer"
-	defaultLogEndpointPath = "/v1/logs"
+	defaultServiceName        = "arkd-signer"
+	defaultLogEndpointPath    = "/v1/logs"
+	defaultMetricEndpointPath = "/v1/metrics"
 )
 
 // The hook emits to the global logger provider, so one is enough however many
@@ -40,8 +45,8 @@ type OtelConfig struct {
 	Environment string
 }
 
-// Setup exports logs over OTLP/HTTP and returns a shutdown function that
-// flushes them. It reads its own environment variables instead of the
+// Setup exports logs and metrics over OTLP/HTTP and returns a shutdown function
+// that flushes both. It reads its own environment variables instead of the
 // signer config, so that it can run first and export config failures too.
 func Setup(ctx context.Context, version string) (func(context.Context) error, error) {
 	cfg := loadOtelConfig()
@@ -83,10 +88,31 @@ func Setup(ctx context.Context, version string) (func(context.Context) error, er
 		sdklog.WithResource(res),
 	)
 
+	metricExporter, err := otlpmetrichttp.New(ctx,
+		otlpmetrichttp.WithEndpointURL(cfg.Endpoint+defaultMetricEndpointPath),
+		otlpmetrichttp.WithHeaders(headers),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create metric exporter: %w", err)
+	}
+
+	meterProvider := sdkmetric.NewMeterProvider(
+		sdkmetric.WithReader(sdkmetric.NewPeriodicReader(metricExporter)),
+		sdkmetric.WithResource(res),
+	)
+
 	global.SetLoggerProvider(loggerProvider)
+	otel.SetMeterProvider(meterProvider)
 	hookOnce.Do(func() { log.AddHook(NewOTelHook()) })
 
-	return loggerProvider.Shutdown, nil
+	return func(ctx context.Context) error {
+		var metricErr error
+		var wg sync.WaitGroup
+		wg.Go(func() { metricErr = meterProvider.Shutdown(ctx) })
+		logErr := loggerProvider.Shutdown(ctx)
+		wg.Wait()
+		return errors.Join(metricErr, logErr)
+	}, nil
 }
 
 // loadOtelConfig reads the ARKD_SIGNER_OTEL_* variables. Telemetry is on only

@@ -9,6 +9,13 @@ import (
 	"github.com/btcsuite/btcd/psbt/v2"
 )
 
+const (
+	OperationBatchFinalization = "batch_finalization"
+	OperationOffchainTx        = "offchain_tx"
+	OperationOnchainTx         = "onchain_tx"
+	OperationIntent            = "intent"
+)
+
 type SignedFinalization struct {
 	Forfeits     []*psbt.Packet
 	CommitmentTx *psbt.Packet
@@ -35,13 +42,23 @@ type Service interface {
 	Stop()
 }
 
+type SignatureRecorder interface {
+	RecordSignatures(ctx context.Context, operation string, current, deprecated int)
+}
+
 type service struct {
 	signer
 	emulatorSvc emulator.Service
+	recorder    SignatureRecorder
 }
 
-func New(keys []*domain.SignerKey, emulatorSvc emulator.Service) *service {
-	return &service{signer{keys}, emulatorSvc}
+func New(
+	keys []*domain.SignerKey, emulatorSvc emulator.Service, recorder SignatureRecorder,
+) *service {
+	if recorder == nil {
+		recorder = noopRecorder{}
+	}
+	return &service{signer{keys}, emulatorSvc, recorder}
 }
 
 func (s *service) GetPublicKeys() PublicKeys {
@@ -78,18 +95,24 @@ func (s *service) SignBatchFinalization(
 		return nil, fmt.Errorf("failed to emulate finalization: %w", err)
 	}
 
+	var signed signatures
 	if finalization.CommitmentTx != nil {
-		if err := s.signTransaction(finalization.CommitmentTx, requests); err != nil {
+		sigs, err := s.signTransaction(finalization.CommitmentTx, requests)
+		if err != nil {
 			return nil, fmt.Errorf("failed to sign commitment tx: %w", err)
 		}
+		signed.merge(sigs)
 	}
 
 	for _, forfeit := range finalization.Forfeits {
-		if err := s.signTransaction(forfeit, requests); err != nil {
+		sigs, err := s.signTransaction(forfeit, requests)
+		if err != nil {
 			return nil, fmt.Errorf("failed to sign forfeit tx %s: %w", forfeit.UnsignedTx.TxID(), err)
 		}
+		signed.merge(sigs)
 	}
 
+	s.record(ctx, OperationBatchFinalization, signed)
 	return &SignedFinalization{
 		Forfeits:     finalization.Forfeits,
 		CommitmentTx: finalization.CommitmentTx,
@@ -102,10 +125,12 @@ func (s *service) SignOnchainTx(ctx context.Context, tx *psbt.Packet) (*psbt.Pac
 		return nil, err
 	}
 
-	if err := s.signTransaction(tx, requests); err != nil {
+	signed, err := s.signTransaction(tx, requests)
+	if err != nil {
 		return nil, err
 	}
 
+	s.record(ctx, OperationOnchainTx, signed)
 	return tx, nil
 }
 
@@ -115,15 +140,19 @@ func (s *service) SignOffchainTx(ctx context.Context, tx emulator.OffchainTx, da
 		return nil, err
 	}
 
-	if err := s.signTransaction(tx.ArkTx, requests); err != nil {
+	signed, err := s.signTransaction(tx.ArkTx, requests)
+	if err != nil {
 		return nil, err
 	}
 	for _, checkpoint := range tx.Checkpoints {
-		if err := s.signTransaction(checkpoint, requests); err != nil {
+		sigs, err := s.signTransaction(checkpoint, requests)
+		if err != nil {
 			return nil, err
 		}
+		signed.merge(sigs)
 	}
 
+	s.record(ctx, OperationOffchainTx, signed)
 	return &tx, nil
 }
 
@@ -134,9 +163,19 @@ func (s *service) SignIntent(ctx context.Context, proof emulator.Proof, data emu
 		return nil, err
 	}
 
-	if err := s.signTransaction(ptx, requests); err != nil {
+	signed, err := s.signTransaction(ptx, requests)
+	if err != nil {
 		return nil, err
 	}
 
+	s.record(ctx, OperationIntent, signed)
 	return ptx, nil
 }
+
+func (s *service) record(ctx context.Context, operation string, signed signatures) {
+	s.recorder.RecordSignatures(ctx, operation, signed.current, signed.deprecated)
+}
+
+type noopRecorder struct{}
+
+func (noopRecorder) RecordSignatures(context.Context, string, int, int) {}

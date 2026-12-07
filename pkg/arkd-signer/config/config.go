@@ -10,11 +10,14 @@ import (
 
 	"github.com/arkade-os/arkd/pkg/arkd-signer/core/application"
 	"github.com/arkade-os/arkd/pkg/arkd-signer/core/domain"
+	"github.com/arkade-os/arkd/pkg/arkd-signer/telemetry"
 	"github.com/arkade-os/emulator/pkg/arkade"
 	"github.com/arkade-os/emulator/pkg/emulator"
 	"github.com/btcsuite/btcd/btcec/v2"
 	log "github.com/sirupsen/logrus"
 	"github.com/spf13/viper"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/metric"
 )
 
 var (
@@ -34,6 +37,7 @@ type Config struct {
 
 	SignerSvc     application.Service `json:"-"`
 	ComputeLimits arkade.ComputeLimits
+	MeterProvider metric.MeterProvider `json:"-"`
 }
 
 type deprecatedKey struct {
@@ -60,12 +64,19 @@ func LoadConfig() (*Config, error) {
 		return nil, fmt.Errorf("error while initializing services: %s", err)
 	}
 
+	meterProvider := otel.GetMeterProvider()
+	signatureCounter, err := telemetry.NewSignatureCounter(meterProvider)
+	if err != nil {
+		return nil, err
+	}
+
 	keys := signerKeys(prvkey, deprecated)
 	return &Config{
 		Port:          viper.GetUint32(Port),
 		LogLevel:      viper.GetInt(LogLevel),
-		SignerSvc:     application.New(keys, emulator.New(computeLimits)),
+		SignerSvc:     application.New(keys, emulator.New(computeLimits), signatureCounter),
 		ComputeLimits: computeLimits,
+		MeterProvider: meterProvider,
 	}, nil
 }
 

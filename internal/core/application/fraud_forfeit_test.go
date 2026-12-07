@@ -261,7 +261,7 @@ func newFraudForfeitFixture(t *testing.T, vtxoIndex int, tweaked bool) fraudForf
 	signerSvc := signerapp.New([]*signerdomain.SignerKey{
 		signerdomain.NewSignerKey(currentKey, 0, true),
 		signerdomain.NewSignerKey(operatorKey, 0, false),
-	}, emulator.New(arkade.DefaultComputeLimits()))
+	}, emulator.New(arkade.DefaultComputeLimits()), nil)
 	t.Cleanup(signerSvc.Stop)
 	signer := &fraudForfeitSigner{handler: signerhandlers.NewSignerHandler(signerSvc)}
 	round := &domain.Round{

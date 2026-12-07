@@ -6,15 +6,18 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	log "github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel"
 	semconv "go.opentelemetry.io/otel/semconv/v1.26.0"
 	"go.opentelemetry.io/otel/trace"
 	collogspb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
+	colmetricspb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	logspb "go.opentelemetry.io/proto/otlp/logs/v1"
 	"google.golang.org/protobuf/proto"
 )
@@ -23,6 +26,7 @@ const (
 	testToken       = "test-token"
 	testVersion     = "test-version"
 	testEnvironment = "test"
+	testCounter     = "test_total"
 
 	traceID = "4bf92f3577b34da6a3ce929d0e0e4736"
 	spanID  = "00f067aa0ba902b7"
@@ -150,10 +154,7 @@ func TestSetup(t *testing.T) {
 			require.NoError(t, shutdown(shutdownCtx))
 
 			// Shutdown flushes, so the export has arrived by now.
-			require.NotEmpty(t, requests)
-			req := <-requests
-			require.NoError(t, req.err)
-			require.Equal(t, defaultLogEndpointPath, req.path)
+			req := findRequest(t, requests, defaultLogEndpointPath)
 			require.Equal(t, "Bearer "+testToken, req.authorize)
 			require.True(t, strings.HasPrefix(req.contentType, "application/x-protobuf"))
 
@@ -192,11 +193,74 @@ func TestSetup(t *testing.T) {
 			t.Cleanup(cancel)
 			require.NoError(t, shutdown(shutdownCtx))
 
-			require.NotEmpty(t, requests)
-			req := <-requests
-			require.NoError(t, req.err)
-			require.Equal(t, defaultLogEndpointPath, req.path)
+			req := findRequest(t, requests, defaultLogEndpointPath)
 			require.Empty(t, req.authorize)
+		})
+
+		t.Run("exports metrics on shutdown", func(t *testing.T) {
+			endpoint, requests := newCollector(t)
+			unsetOtelEnv(t)
+			t.Setenv(otelEndpointEnv, endpoint)
+			t.Setenv(otelTokenEnv, testToken)
+			t.Setenv(otelEnvironmentEnv, testEnvironment)
+
+			shutdown, err := Setup(t.Context(), testVersion)
+			require.NoError(t, err)
+
+			counter, err := otel.GetMeterProvider().Meter("test").Int64Counter(testCounter)
+			require.NoError(t, err)
+			counter.Add(t.Context(), 1)
+
+			shutdownCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			t.Cleanup(cancel)
+			require.NoError(t, shutdown(shutdownCtx))
+
+			req := findRequest(t, requests, defaultMetricEndpointPath)
+			require.Equal(t, "Bearer "+testToken, req.authorize)
+
+			var metrics colmetricspb.ExportMetricsServiceRequest
+			require.NoError(t, proto.Unmarshal(req.body, &metrics))
+			require.Len(t, metrics.GetResourceMetrics(), 1)
+			resourceMetrics := metrics.GetResourceMetrics()[0]
+
+			attrs := map[string]string{}
+			for _, kv := range resourceMetrics.GetResource().GetAttributes() {
+				attrs[kv.GetKey()] = kv.GetValue().GetStringValue()
+			}
+			require.Equal(t, testEnvironment, attrs[string(semconv.DeploymentEnvironmentKey)])
+
+			var names []string
+			for _, scopeMetrics := range resourceMetrics.GetScopeMetrics() {
+				for _, m := range scopeMetrics.GetMetrics() {
+					names = append(names, m.GetName())
+				}
+			}
+			require.Contains(t, names, testCounter)
+		})
+
+		t.Run("exports logs when the metrics upstream fails", func(t *testing.T) {
+			endpoint, requests := newCollector(t, defaultMetricEndpointPath)
+			unsetOtelEnv(t)
+			t.Setenv("OTEL_BLRP_SCHEDULE_DELAY", "60000")
+			t.Setenv(otelEndpointEnv, endpoint)
+
+			shutdown, err := Setup(t.Context(), testVersion)
+			require.NoError(t, err)
+
+			counter, err := otel.GetMeterProvider().Meter("test").Int64Counter(testCounter)
+			require.NoError(t, err)
+			counter.Add(t.Context(), 1)
+			const logMessage = "flushed despite metrics failure"
+			log.Info(logMessage)
+
+			shutdownCtx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			t.Cleanup(cancel)
+			require.Error(t, shutdown(shutdownCtx))
+
+			req := findRequest(t, requests, defaultLogEndpointPath)
+			var logs collogspb.ExportLogsServiceRequest
+			require.NoError(t, proto.Unmarshal(req.body, &logs))
+			findLogRecord(t, &logs, logMessage)
 		})
 	})
 
@@ -221,7 +285,7 @@ func TestSetup(t *testing.T) {
 	})
 }
 
-func newCollector(t *testing.T) (string, <-chan exportRequest) {
+func newCollector(t *testing.T, failPaths ...string) (string, <-chan exportRequest) {
 	t.Helper()
 
 	requests := make(chan exportRequest, 8)
@@ -234,10 +298,30 @@ func newCollector(t *testing.T) (string, <-chan exportRequest) {
 			body:        body,
 			err:         err,
 		}
+		if slices.Contains(failPaths, r.URL.Path) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		w.WriteHeader(http.StatusOK)
 	}))
 	t.Cleanup(server.Close)
 	return server.URL, requests
+}
+
+func findRequest(t *testing.T, requests <-chan exportRequest, path string) exportRequest {
+	t.Helper()
+	for {
+		select {
+		case req := <-requests:
+			require.NoError(t, req.err)
+			if req.path == path {
+				return req
+			}
+		default:
+			require.Failf(t, "export not received", "nothing posted to %s", path)
+			return exportRequest{}
+		}
+	}
 }
 
 func findLogRecord(
