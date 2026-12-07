@@ -3,7 +3,7 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/d5cc6833999746cffdfe0598f7bc801a57b887a9";
-    enclave.url = "github:ArkLabsHQ/enclave/3a4a0c8dd0fb2d81ba42779f9c554c6dff1b8a09"; # v0.2.1
+    enclave.url = "github:ArkLabsHQ/enclave/d4fb3f5b07f41cdd1dfdbb5fe181f880486b2d5e"; # v0.3.0
   };
 
   outputs =
@@ -25,7 +25,7 @@
       buildGoModule = pkgs.buildGoModule.override { inherit go; };
 
       # Version here needs to be bumped to match arkd prior to a new EIF tag and deployment.
-      version = "0.9.28-dev";
+      version = "0.9.28";
 
       arkd-signer = buildGoModule {
         pname = "arkd-signer";
