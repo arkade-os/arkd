@@ -11,8 +11,8 @@ replace github.com/arkade-os/arkd/pkg/errors => ../errors
 require (
 	github.com/arkade-os/arkd/api-spec v0.0.0-00010101000000-000000000000
 	github.com/arkade-os/arkd/pkg/ark-lib v0.8.1-0.20261105114752-97386cb3d95c
-	github.com/arkade-os/emulator/pkg/arkade v0.2.0
-	github.com/arkade-os/emulator/pkg/emulator v0.2.0
+	github.com/arkade-os/emulator/pkg/arkade v0.2.1
+	github.com/arkade-os/emulator/pkg/emulator v0.2.1
 	github.com/btcsuite/btcd v0.26.2
 	github.com/btcsuite/btcd/btcec/v2 v2.5.0
 	github.com/btcsuite/btcd/btcutil/v2 v2.0.1

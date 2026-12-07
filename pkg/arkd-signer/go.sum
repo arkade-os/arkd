@@ -1,9 +1,9 @@
 github.com/AdaLogics/go-fuzz-headers v0.0.0-20240806141605-e8a1dd7889d6 h1:He8afgbRMd7mFxO99hRNu+6tazq8nFF9lIwo9JFroBk=
 github.com/AdaLogics/go-fuzz-headers v0.0.0-20240806141605-e8a1dd7889d6/go.mod h1:8o94RPi1/7XTJvwPpRSzSUedZrtlirdB3r9Z20bi2f8=
-github.com/arkade-os/emulator/pkg/arkade v0.2.0 h1:laR0VZN3+Tr/kG8GW2o1m1R2FVS0cFlmTaOwWs24uOQ=
-github.com/arkade-os/emulator/pkg/arkade v0.2.0/go.mod h1:FXV0V6/SFckzIe3tRg8p24uL6H5ewuvsLEsqOj7y6pk=
-github.com/arkade-os/emulator/pkg/emulator v0.2.0 h1:64Jn88E8VBh8ovEjbCEl9ZOD68ksomcu/oDCmcd9klU=
-github.com/arkade-os/emulator/pkg/emulator v0.2.0/go.mod h1:im3AYhc7k1SK3wgMZG4iwqFSSxPGw0fH79qArz/wA3M=
+github.com/arkade-os/emulator/pkg/arkade v0.2.1 h1:/kN5hSFOHfNz49erZhvnhTmkS5BpdziT+u0D4UOtAuU=
+github.com/arkade-os/emulator/pkg/arkade v0.2.1/go.mod h1:FXV0V6/SFckzIe3tRg8p24uL6H5ewuvsLEsqOj7y6pk=
+github.com/arkade-os/emulator/pkg/emulator v0.2.1 h1:3ECvM9iW9EdgNaJeguK2756XJvxqbo8W4blkcNJb+Bg=
+github.com/arkade-os/emulator/pkg/emulator v0.2.1/go.mod h1:LZT+YFaL3CSXk3YbzovS/DuXNyR4EZJjVnbMenO3xvU=
 github.com/bits-and-blooms/bitset v1.20.0 h1:2F+rfL86jE2d/bmw7OhqUg2Sj/1rURkBn3MdfoPyRVU=
 github.com/bits-and-blooms/bitset v1.20.0/go.mod h1:7hO7Gc7Pp1vODcmWvKMRA9BNmbv6a/7QIWpPxHddWR8=
 github.com/btcsuite/btcd v0.26.2 h1:hPXzICjUZOsW2JwBLg9nHwGabc/D7pJDlna2vTB/SWI=

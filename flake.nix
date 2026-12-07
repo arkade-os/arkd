@@ -54,7 +54,7 @@
         # set the value temporarily, on a local environment, to `lib.fakeHash` and run:
         # `nix build .#arkd-signer`. Then copy the output hash after "got:" to the `vendorHash` value
         # below.
-        vendorHash = "sha256-ciUG2hzCna37O6jKsFM/4nEomg9SGX+0jMrCNJYornc=";
+        vendorHash = "sha256-J5hXx280Dgaz5RBEnhs05Joe8sAVMMpQwCmvO7EJPuA=";
 
         env.CGO_ENABLED = "0";
         ldflags = [
