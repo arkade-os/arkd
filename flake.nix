@@ -86,7 +86,8 @@
           # HISTORY
           # =======
           # 2026-11-25: 75384a5 v0.9.27 (genesis)
-          ENCLAVE_PREVIOUS_PCR0 = "75384a51e62ce7f5bbeeaee58fda07a2874aac770d47a59489b78e221994172c9586de632173a8cdad73f9f9957432aa";
+          # 2026-12-08: afff4f5 v0.9.28
+          ENCLAVE_PREVIOUS_PCR0 = "afff4f532823161d71c449795a7e1b4366c265a5219337753361ccb7451dfb5db470161fd8a6a4479e00c3f1b7a87233";
           ENCLAVE_DEV = "false";
           ENCLAVE_METRICS = "true";
           ENCLAVE_MIGRATION_COOLDOWN = "30m";
@@ -134,7 +135,8 @@
           # HISTORY
           # =======
           # 2026-11-24: 48b722f v0.9.27 (genesis)
-          ENCLAVE_PREVIOUS_PCR0 = "48b722f36a81282bbb1581ec26be79b3cba07a46887d22b284ecf2333431a20ff32fa22c278da16787ede48776c70632";
+          # 2026-12-08: 319443f v0.9.28
+          ENCLAVE_PREVIOUS_PCR0 = "319443fe2fbbd174083c2f08ab1cdeb1045a4086319614d26701c464a444b428eff948b1713e57f2be13389c3d219f89";
           ENCLAVE_DEV = "false";
           ENCLAVE_METRICS = "true";
           ENCLAVE_MIGRATION_COOLDOWN = "30m";
@@ -184,7 +186,8 @@
           # 2026-11-17: 747719b v0.9.27-rc.5 (genesis)
           # 2026-11-23: 25b9f6a v0.9.27-rc.7
           # 2026-12-02: 2ac7403 v0.9.28-dev
-          ENCLAVE_PREVIOUS_PCR0 = "2ac74030edadf741541aad1e93d2d97d6b49c5a6736e079074a61eb1e661a36255c3ecbeb04f5bb2d97237756c955ec4";
+          # 2026-12-07: 3ceb92a v0.9.28
+          ENCLAVE_PREVIOUS_PCR0 = "3ceb92a9f830e8a901f6a3c164ec6a3357b939f603df1e58b7243773cfef9257e2dfbc717fa57235f037cfc14b0624c8";
           ENCLAVE_DEV = "false";
           ENCLAVE_METRICS = "true";
           ENCLAVE_MIGRATION_COOLDOWN = "30m";
