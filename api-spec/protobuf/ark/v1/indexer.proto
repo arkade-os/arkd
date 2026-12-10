@@ -153,7 +153,7 @@ service IndexerService {
   };
 
   // GetUtxos returns the utxos spent with the server's signature, either boarding utxos
-  // settled in a batch or utxos cosigned with CosignOnchainTx, by script or by outpoint.
+  // settled in a batch or utxos cosigned with SubmitOnchainTx, by script or by outpoint.
   rpc GetUtxos(GetUtxosRequest) returns (GetUtxosResponse) {
     option (meshapi.gateway.http) = {
       get: "/v1/indexer/utxos"

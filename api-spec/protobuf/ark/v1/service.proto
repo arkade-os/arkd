@@ -147,15 +147,19 @@ service ArkService {
     };
   }
 
-  // CosignOnchainTx cosigns and broadcasts an onchain tx spending utxos locked with the server,
+  // SubmitOnchainTx cosigns and broadcasts an onchain tx spending utxos locked with the server,
   // like boarding utxos. Inputs to cosign must be confirmed, reveal their taptree, be signed by
   // every other cosigner with sighash ALL or DEFAULT, and have their exit path still far from
   // maturing. Other inputs are left as is, but must be fully signed.
   // A utxo is cosigned once: the tx can't be replaced, fee bump it with CPFP.
-  rpc CosignOnchainTx(CosignOnchainTxRequest) returns (CosignOnchainTxResponse) {
+  rpc SubmitOnchainTx(SubmitOnchainTxRequest) returns (SubmitOnchainTxResponse) {
     option (meshapi.gateway.http) = {
-      post: "/v1/tx/onchain/cosign"
+      post: "/v1/tx/onchain/submit"
       body: "*"
+      additional_bindings {
+        post: "/v1/tx/onchain/cosign"
+        body: "*"
+      }
     };
   }
 
@@ -332,11 +336,11 @@ message GetPendingTxResponse {
   repeated PendingTx pending_txs = 1;
 }
 
-message CosignOnchainTxRequest {
+message SubmitOnchainTxRequest {
   // Base64 PSBT, signed by every cosigner but the server.
   string tx = 1;
 }
-message CosignOnchainTxResponse {
+message SubmitOnchainTxResponse {
   // Txid of the broadcasted tx.
   string txid = 1;
 }

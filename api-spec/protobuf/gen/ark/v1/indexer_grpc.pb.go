@@ -98,7 +98,7 @@ type IndexerServiceClient interface {
 	// supported filter combinations and their semantics.
 	UpdateSubscription(ctx context.Context, in *UpdateSubscriptionRequest, opts ...grpc.CallOption) (*UpdateSubscriptionResponse, error)
 	// GetUtxos returns the utxos spent with the server's signature, either boarding utxos
-	// settled in a batch or utxos cosigned with CosignOnchainTx, by script or by outpoint.
+	// settled in a batch or utxos cosigned with SubmitOnchainTx, by script or by outpoint.
 	GetUtxos(ctx context.Context, in *GetUtxosRequest, opts ...grpc.CallOption) (*GetUtxosResponse, error)
 }
 
@@ -331,7 +331,7 @@ type IndexerServiceServer interface {
 	// supported filter combinations and their semantics.
 	UpdateSubscription(context.Context, *UpdateSubscriptionRequest) (*UpdateSubscriptionResponse, error)
 	// GetUtxos returns the utxos spent with the server's signature, either boarding utxos
-	// settled in a batch or utxos cosigned with CosignOnchainTx, by script or by outpoint.
+	// settled in a batch or utxos cosigned with SubmitOnchainTx, by script or by outpoint.
 	GetUtxos(context.Context, *GetUtxosRequest) (*GetUtxosResponse, error)
 }
 

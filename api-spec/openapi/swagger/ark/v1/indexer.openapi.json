@@ -668,7 +668,7 @@
         "tags": [
           "IndexerService"
         ],
-        "description": "GetUtxos returns the utxos spent with the server's signature, either boarding utxos\nsettled in a batch or utxos cosigned with CosignOnchainTx, by script or by outpoint.",
+        "description": "GetUtxos returns the utxos spent with the server's signature, either boarding utxos\nsettled in a batch or utxos cosigned with SubmitOnchainTx, by script or by outpoint.",
         "operationId": "IndexerService_GetUtxos",
         "parameters": [
           {

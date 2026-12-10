@@ -32,7 +32,7 @@ const (
 	ArkService_SubmitTx_FullMethodName               = "/ark.v1.ArkService/SubmitTx"
 	ArkService_FinalizeTx_FullMethodName             = "/ark.v1.ArkService/FinalizeTx"
 	ArkService_GetPendingTx_FullMethodName           = "/ark.v1.ArkService/GetPendingTx"
-	ArkService_CosignOnchainTx_FullMethodName        = "/ark.v1.ArkService/CosignOnchainTx"
+	ArkService_SubmitOnchainTx_FullMethodName        = "/ark.v1.ArkService/SubmitOnchainTx"
 	ArkService_GetTransactionsStream_FullMethodName  = "/ark.v1.ArkService/GetTransactionsStream"
 	ArkService_GetIntent_FullMethodName              = "/ark.v1.ArkService/GetIntent"
 )
@@ -102,12 +102,12 @@ type ArkServiceClient interface {
 	// GetPendingTx returns not finalized transaction(s) for a given set of inputs.
 	// the client should provide a BIP322 proof of ownership of the inputs
 	GetPendingTx(ctx context.Context, in *GetPendingTxRequest, opts ...grpc.CallOption) (*GetPendingTxResponse, error)
-	// CosignOnchainTx cosigns and broadcasts an onchain tx spending utxos locked with the server,
+	// SubmitOnchainTx cosigns and broadcasts an onchain tx spending utxos locked with the server,
 	// like boarding utxos. Inputs to cosign must be confirmed, reveal their taptree, be signed by
 	// every other cosigner with sighash ALL or DEFAULT, and have their exit path still far from
 	// maturing. Other inputs are left as is, but must be fully signed.
 	// A utxo is cosigned once: the tx can't be replaced, fee bump it with CPFP.
-	CosignOnchainTx(ctx context.Context, in *CosignOnchainTxRequest, opts ...grpc.CallOption) (*CosignOnchainTxResponse, error)
+	SubmitOnchainTx(ctx context.Context, in *SubmitOnchainTxRequest, opts ...grpc.CallOption) (*SubmitOnchainTxResponse, error)
 	// GetTransactionsStream is a server-side streaming RPC that allows clients to receive
 	// notifications in real-time about any commitment tx or ark tx processed and finalized by the
 	// server.
@@ -264,10 +264,10 @@ func (c *arkServiceClient) GetPendingTx(ctx context.Context, in *GetPendingTxReq
 	return out, nil
 }
 
-func (c *arkServiceClient) CosignOnchainTx(ctx context.Context, in *CosignOnchainTxRequest, opts ...grpc.CallOption) (*CosignOnchainTxResponse, error) {
+func (c *arkServiceClient) SubmitOnchainTx(ctx context.Context, in *SubmitOnchainTxRequest, opts ...grpc.CallOption) (*SubmitOnchainTxResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(CosignOnchainTxResponse)
-	err := c.cc.Invoke(ctx, ArkService_CosignOnchainTx_FullMethodName, in, out, cOpts...)
+	out := new(SubmitOnchainTxResponse)
+	err := c.cc.Invoke(ctx, ArkService_SubmitOnchainTx_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -368,12 +368,12 @@ type ArkServiceServer interface {
 	// GetPendingTx returns not finalized transaction(s) for a given set of inputs.
 	// the client should provide a BIP322 proof of ownership of the inputs
 	GetPendingTx(context.Context, *GetPendingTxRequest) (*GetPendingTxResponse, error)
-	// CosignOnchainTx cosigns and broadcasts an onchain tx spending utxos locked with the server,
+	// SubmitOnchainTx cosigns and broadcasts an onchain tx spending utxos locked with the server,
 	// like boarding utxos. Inputs to cosign must be confirmed, reveal their taptree, be signed by
 	// every other cosigner with sighash ALL or DEFAULT, and have their exit path still far from
 	// maturing. Other inputs are left as is, but must be fully signed.
 	// A utxo is cosigned once: the tx can't be replaced, fee bump it with CPFP.
-	CosignOnchainTx(context.Context, *CosignOnchainTxRequest) (*CosignOnchainTxResponse, error)
+	SubmitOnchainTx(context.Context, *SubmitOnchainTxRequest) (*SubmitOnchainTxResponse, error)
 	// GetTransactionsStream is a server-side streaming RPC that allows clients to receive
 	// notifications in real-time about any commitment tx or ark tx processed and finalized by the
 	// server.
@@ -429,8 +429,8 @@ func (UnimplementedArkServiceServer) FinalizeTx(context.Context, *FinalizeTxRequ
 func (UnimplementedArkServiceServer) GetPendingTx(context.Context, *GetPendingTxRequest) (*GetPendingTxResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetPendingTx not implemented")
 }
-func (UnimplementedArkServiceServer) CosignOnchainTx(context.Context, *CosignOnchainTxRequest) (*CosignOnchainTxResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method CosignOnchainTx not implemented")
+func (UnimplementedArkServiceServer) SubmitOnchainTx(context.Context, *SubmitOnchainTxRequest) (*SubmitOnchainTxResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method SubmitOnchainTx not implemented")
 }
 func (UnimplementedArkServiceServer) GetTransactionsStream(*GetTransactionsStreamRequest, grpc.ServerStreamingServer[GetTransactionsStreamResponse]) error {
 	return status.Error(codes.Unimplemented, "method GetTransactionsStream not implemented")
@@ -685,20 +685,20 @@ func _ArkService_GetPendingTx_Handler(srv interface{}, ctx context.Context, dec 
 	return interceptor(ctx, in, info, handler)
 }
 
-func _ArkService_CosignOnchainTx_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(CosignOnchainTxRequest)
+func _ArkService_SubmitOnchainTx_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SubmitOnchainTxRequest)
 	if err := dec(in); err != nil {
 		return nil, err
 	}
 	if interceptor == nil {
-		return srv.(ArkServiceServer).CosignOnchainTx(ctx, in)
+		return srv.(ArkServiceServer).SubmitOnchainTx(ctx, in)
 	}
 	info := &grpc.UnaryServerInfo{
 		Server:     srv,
-		FullMethod: ArkService_CosignOnchainTx_FullMethodName,
+		FullMethod: ArkService_SubmitOnchainTx_FullMethodName,
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(ArkServiceServer).CosignOnchainTx(ctx, req.(*CosignOnchainTxRequest))
+		return srv.(ArkServiceServer).SubmitOnchainTx(ctx, req.(*SubmitOnchainTxRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -788,8 +788,8 @@ var ArkService_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _ArkService_GetPendingTx_Handler,
 		},
 		{
-			MethodName: "CosignOnchainTx",
-			Handler:    _ArkService_CosignOnchainTx_Handler,
+			MethodName: "SubmitOnchainTx",
+			Handler:    _ArkService_SubmitOnchainTx_Handler,
 		},
 		{
 			MethodName: "GetIntent",

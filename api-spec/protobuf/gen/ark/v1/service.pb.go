@@ -1714,7 +1714,7 @@ func (x *GetPendingTxResponse) GetPendingTxs() []*PendingTx {
 	return nil
 }
 
-type CosignOnchainTxRequest struct {
+type SubmitOnchainTxRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Base64 PSBT, signed by every cosigner but the server.
 	Tx            string `protobuf:"bytes,1,opt,name=tx,proto3" json:"tx,omitempty"`
@@ -1722,20 +1722,20 @@ type CosignOnchainTxRequest struct {
 	sizeCache     protoimpl.SizeCache
 }
 
-func (x *CosignOnchainTxRequest) Reset() {
-	*x = CosignOnchainTxRequest{}
+func (x *SubmitOnchainTxRequest) Reset() {
+	*x = SubmitOnchainTxRequest{}
 	mi := &file_ark_v1_service_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *CosignOnchainTxRequest) String() string {
+func (x *SubmitOnchainTxRequest) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*CosignOnchainTxRequest) ProtoMessage() {}
+func (*SubmitOnchainTxRequest) ProtoMessage() {}
 
-func (x *CosignOnchainTxRequest) ProtoReflect() protoreflect.Message {
+func (x *SubmitOnchainTxRequest) ProtoReflect() protoreflect.Message {
 	mi := &file_ark_v1_service_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
@@ -1747,19 +1747,19 @@ func (x *CosignOnchainTxRequest) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use CosignOnchainTxRequest.ProtoReflect.Descriptor instead.
-func (*CosignOnchainTxRequest) Descriptor() ([]byte, []int) {
+// Deprecated: Use SubmitOnchainTxRequest.ProtoReflect.Descriptor instead.
+func (*SubmitOnchainTxRequest) Descriptor() ([]byte, []int) {
 	return file_ark_v1_service_proto_rawDescGZIP(), []int{28}
 }
 
-func (x *CosignOnchainTxRequest) GetTx() string {
+func (x *SubmitOnchainTxRequest) GetTx() string {
 	if x != nil {
 		return x.Tx
 	}
 	return ""
 }
 
-type CosignOnchainTxResponse struct {
+type SubmitOnchainTxResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Txid of the broadcasted tx.
 	Txid          string `protobuf:"bytes,1,opt,name=txid,proto3" json:"txid,omitempty"`
@@ -1767,20 +1767,20 @@ type CosignOnchainTxResponse struct {
 	sizeCache     protoimpl.SizeCache
 }
 
-func (x *CosignOnchainTxResponse) Reset() {
-	*x = CosignOnchainTxResponse{}
+func (x *SubmitOnchainTxResponse) Reset() {
+	*x = SubmitOnchainTxResponse{}
 	mi := &file_ark_v1_service_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *CosignOnchainTxResponse) String() string {
+func (x *SubmitOnchainTxResponse) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*CosignOnchainTxResponse) ProtoMessage() {}
+func (*SubmitOnchainTxResponse) ProtoMessage() {}
 
-func (x *CosignOnchainTxResponse) ProtoReflect() protoreflect.Message {
+func (x *SubmitOnchainTxResponse) ProtoReflect() protoreflect.Message {
 	mi := &file_ark_v1_service_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
@@ -1792,12 +1792,12 @@ func (x *CosignOnchainTxResponse) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use CosignOnchainTxResponse.ProtoReflect.Descriptor instead.
-func (*CosignOnchainTxResponse) Descriptor() ([]byte, []int) {
+// Deprecated: Use SubmitOnchainTxResponse.ProtoReflect.Descriptor instead.
+func (*SubmitOnchainTxResponse) Descriptor() ([]byte, []int) {
 	return file_ark_v1_service_proto_rawDescGZIP(), []int{29}
 }
 
-func (x *CosignOnchainTxResponse) GetTxid() string {
+func (x *SubmitOnchainTxResponse) GetTxid() string {
 	if x != nil {
 		return x.Txid
 	}
@@ -2210,9 +2210,9 @@ const file_ark_v1_service_proto_rawDesc = "" +
 	"\x14GetPendingTxResponse\x122\n" +
 	"\vpending_txs\x18\x01 \x03(\v2\x11.ark.v1.PendingTxR\n" +
 	"pendingTxs\"(\n" +
-	"\x16CosignOnchainTxRequest\x12\x0e\n" +
+	"\x16SubmitOnchainTxRequest\x12\x0e\n" +
 	"\x02tx\x18\x01 \x01(\tR\x02tx\"-\n" +
-	"\x17CosignOnchainTxResponse\x12\x12\n" +
+	"\x17SubmitOnchainTxResponse\x12\x12\n" +
 	"\x04txid\x18\x01 \x01(\tR\x04txid\"\x1e\n" +
 	"\x1cGetTransactionsStreamRequest\"\xff\x01\n" +
 	"\x1dGetTransactionsStreamResponse\x12=\n" +
@@ -2227,7 +2227,7 @@ const file_ark_v1_service_proto_rawDesc = "" +
 	"\x06filter\"e\n" +
 	"\x11GetIntentResponse\x12&\n" +
 	"\x06intent\x18\x01 \x01(\v2\x0e.ark.v1.IntentR\x06intent\x12(\n" +
-	"\aintents\x18\x02 \x03(\v2\x0e.ark.v1.IntentR\aintents2\x93\x0e\n" +
+	"\aintents\x18\x02 \x03(\v2\x0e.ark.v1.IntentR\aintents2\xb0\x0e\n" +
 	"\n" +
 	"ArkService\x12I\n" +
 	"\aGetInfo\x12\x16.ark.v1.GetInfoRequest\x1a\x17.ark.v1.GetInfoResponse\"\r\xb2J\n" +
@@ -2244,8 +2244,8 @@ const file_ark_v1_service_proto_rawDesc = "" +
 	"\bSubmitTx\x12\x17.ark.v1.SubmitTxRequest\x1a\x18.ark.v1.SubmitTxResponse\"\x15\xb2J\x12B\x01*\"\r/v1/tx/submit\x12\\\n" +
 	"\n" +
 	"FinalizeTx\x12\x19.ark.v1.FinalizeTxRequest\x1a\x1a.ark.v1.FinalizeTxResponse\"\x17\xb2J\x14B\x01*\"\x0f/v1/tx/finalize\x12a\n" +
-	"\fGetPendingTx\x12\x1b.ark.v1.GetPendingTxRequest\x1a\x1c.ark.v1.GetPendingTxResponse\"\x16\xb2J\x13B\x01*\"\x0e/v1/tx/pending\x12q\n" +
-	"\x0fCosignOnchainTx\x12\x1e.ark.v1.CosignOnchainTxRequest\x1a\x1f.ark.v1.CosignOnchainTxResponse\"\x1d\xb2J\x1aB\x01*\"\x15/v1/tx/onchain/cosign\x12z\n" +
+	"\fGetPendingTx\x12\x1b.ark.v1.GetPendingTxRequest\x1a\x1c.ark.v1.GetPendingTxResponse\"\x16\xb2J\x13B\x01*\"\x0e/v1/tx/pending\x12\x8d\x01\n" +
+	"\x0fSubmitOnchainTx\x12\x1e.ark.v1.SubmitOnchainTxRequest\x1a\x1f.ark.v1.SubmitOnchainTxResponse\"9\xb2J6B\x01*R\x1aB\x01*\"\x15/v1/tx/onchain/cosign\"\x15/v1/tx/onchain/submit\x12z\n" +
 	"\x15GetTransactionsStream\x12$.ark.v1.GetTransactionsStreamRequest\x1a%.ark.v1.GetTransactionsStreamResponse\"\x12\xb2J\x0fb\x04\b\x01\x18\x01\x12\a/v1/txs0\x01\x12b\n" +
 	"\tGetIntent\x12\x18.ark.v1.GetIntentRequest\x1a\x19.ark.v1.GetIntentResponse\" \xb2J\x1dR\x0fB\x01*\"\n" +
 	"/v1/intent\x12\n" +
@@ -2295,8 +2295,8 @@ var file_ark_v1_service_proto_goTypes = []any{
 	(*FinalizeTxResponse)(nil),             // 25: ark.v1.FinalizeTxResponse
 	(*GetPendingTxRequest)(nil),            // 26: ark.v1.GetPendingTxRequest
 	(*GetPendingTxResponse)(nil),           // 27: ark.v1.GetPendingTxResponse
-	(*CosignOnchainTxRequest)(nil),         // 28: ark.v1.CosignOnchainTxRequest
-	(*CosignOnchainTxResponse)(nil),        // 29: ark.v1.CosignOnchainTxResponse
+	(*SubmitOnchainTxRequest)(nil),         // 28: ark.v1.SubmitOnchainTxRequest
+	(*SubmitOnchainTxResponse)(nil),        // 29: ark.v1.SubmitOnchainTxResponse
 	(*GetTransactionsStreamRequest)(nil),   // 30: ark.v1.GetTransactionsStreamRequest
 	(*GetTransactionsStreamResponse)(nil),  // 31: ark.v1.GetTransactionsStreamResponse
 	(*GetIntentRequest)(nil),               // 32: ark.v1.GetIntentRequest
@@ -2367,7 +2367,7 @@ var file_ark_v1_service_proto_depIdxs = []int32{
 	22, // 41: ark.v1.ArkService.SubmitTx:input_type -> ark.v1.SubmitTxRequest
 	24, // 42: ark.v1.ArkService.FinalizeTx:input_type -> ark.v1.FinalizeTxRequest
 	26, // 43: ark.v1.ArkService.GetPendingTx:input_type -> ark.v1.GetPendingTxRequest
-	28, // 44: ark.v1.ArkService.CosignOnchainTx:input_type -> ark.v1.CosignOnchainTxRequest
+	28, // 44: ark.v1.ArkService.SubmitOnchainTx:input_type -> ark.v1.SubmitOnchainTxRequest
 	30, // 45: ark.v1.ArkService.GetTransactionsStream:input_type -> ark.v1.GetTransactionsStreamRequest
 	32, // 46: ark.v1.ArkService.GetIntent:input_type -> ark.v1.GetIntentRequest
 	1,  // 47: ark.v1.ArkService.GetInfo:output_type -> ark.v1.GetInfoResponse
@@ -2383,7 +2383,7 @@ var file_ark_v1_service_proto_depIdxs = []int32{
 	23, // 57: ark.v1.ArkService.SubmitTx:output_type -> ark.v1.SubmitTxResponse
 	25, // 58: ark.v1.ArkService.FinalizeTx:output_type -> ark.v1.FinalizeTxResponse
 	27, // 59: ark.v1.ArkService.GetPendingTx:output_type -> ark.v1.GetPendingTxResponse
-	29, // 60: ark.v1.ArkService.CosignOnchainTx:output_type -> ark.v1.CosignOnchainTxResponse
+	29, // 60: ark.v1.ArkService.SubmitOnchainTx:output_type -> ark.v1.SubmitOnchainTxResponse
 	31, // 61: ark.v1.ArkService.GetTransactionsStream:output_type -> ark.v1.GetTransactionsStreamResponse
 	33, // 62: ark.v1.ArkService.GetIntent:output_type -> ark.v1.GetIntentResponse
 	47, // [47:63] is the sub-list for method output_type

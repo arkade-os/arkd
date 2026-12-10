@@ -22,7 +22,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 )
 
-func TestCosignOnchainTx(t *testing.T) {
+func TestSubmitOnchainTx(t *testing.T) {
 	require.NoError(t, generateBlocks(1))
 
 	// The plain path: a confirmed boarding utxo is spent to an arbitrary destination with
@@ -72,7 +72,7 @@ func TestCosignOnchainTx(t *testing.T) {
 		require.NoError(t, err)
 
 		// Submit a request providing the unsigned tx to ensure it's rejected.
-		resp, err := cosignOnchainTx(ctx, unsignedTx)
+		resp, err := submitOnchainTx(ctx, unsignedTx)
 		require.Nil(t, resp)
 		require.Error(t, err)
 		require.ErrorContains(t, err, "missing signatures for input")
@@ -90,12 +90,12 @@ func TestCosignOnchainTx(t *testing.T) {
 
 		// Finally, submit the signed transaction, spending the still unconfirmed utxo, and verify
 		// it's broadcasted.
-		resp, err = cosignOnchainTx(ctx, signedTx)
+		resp, err = submitOnchainTx(ctx, signedTx)
 		require.NoError(t, err)
 		require.NotNil(t, resp)
 		require.NotEmpty(t, resp.GetTxid())
 
-		noResp, err := cosignOnchainTx(ctx, signedTx)
+		noResp, err := submitOnchainTx(ctx, signedTx)
 		require.Nil(t, noResp)
 		require.Error(t, err)
 		require.ErrorContains(t, err, "already spent")
@@ -226,11 +226,11 @@ func TestCosignOnchainTx(t *testing.T) {
 				}
 
 				// Paying bob instead of alice fails the script.
-				resp, err := cosignOnchainTx(ctx, spend(t, bobScript))
+				resp, err := submitOnchainTx(ctx, spend(t, bobScript))
 				require.Nil(t, resp)
 				require.ErrorContains(t, err, "failed to execute arkade script")
 
-				resp, err = cosignOnchainTx(ctx, spend(t, alicePkScript))
+				resp, err = submitOnchainTx(ctx, spend(t, alicePkScript))
 				require.NoError(t, err)
 				require.NotEmpty(t, resp.GetTxid())
 
@@ -305,7 +305,7 @@ func TestCosignOnchainTx(t *testing.T) {
 		signedTx, err := alice.SignTransaction(ctx, unsignedTx)
 		require.NoError(t, err)
 
-		resp, err := cosignOnchainTx(ctx, signedTx)
+		resp, err := submitOnchainTx(ctx, signedTx)
 		require.NoError(t, err)
 		require.NotNil(t, resp)
 		cosignTxid := resp.GetTxid()
@@ -410,7 +410,7 @@ func TestCosignOnchainTx(t *testing.T) {
 		signedTx, err := alice.SignTransaction(ctx, unsignedTx)
 		require.NoError(t, err)
 
-		resp, err := cosignOnchainTx(ctx, signedTx)
+		resp, err := submitOnchainTx(ctx, signedTx)
 		require.NoError(t, err)
 		require.NotNil(t, resp)
 		require.NotEmpty(t, resp.GetTxid())
@@ -545,10 +545,10 @@ func onchainSpendPacket(
 	return ptx
 }
 
-// cosignOnchainTx asks arkd to sign and broadcast signedTx.
-func cosignOnchainTx(
+// submitOnchainTx asks arkd to sign and broadcast signedTx.
+func submitOnchainTx(
 	ctx context.Context, signedTx string,
-) (*arkv1.CosignOnchainTxResponse, error) {
+) (*arkv1.SubmitOnchainTxResponse, error) {
 	conn, err := grpc.NewClient(
 		serverUrl, grpc.WithTransportCredentials(insecure.NewCredentials()),
 	)
@@ -557,7 +557,7 @@ func cosignOnchainTx(
 	}
 	defer func() { _ = conn.Close() }()
 
-	return arkv1.NewArkServiceClient(conn).CosignOnchainTx(
-		ctx, &arkv1.CosignOnchainTxRequest{Tx: signedTx},
+	return arkv1.NewArkServiceClient(conn).SubmitOnchainTx(
+		ctx, &arkv1.SubmitOnchainTxRequest{Tx: signedTx},
 	)
 }
