@@ -988,6 +988,8 @@ func (s *service) SubmitOffchainTx(
 
 		switch closure.(type) {
 		case *script.CLTVMultisigClosure, *script.MultisigClosure, *script.ConditionMultisigClosure:
+		case *script.CSVMultisigClosure, *script.ConditionCSVMultisigClosure:
+			return nil, exitClosureSpendError(closure, vtxoScript, checkpointTxid, inputIndex)
 		default:
 			return nil, errors.INVALID_PSBT_INPUT.New(
 				"invalid spending tapscript on input %d: %x", inputIndex, spendingTapscript.Script,
@@ -6114,6 +6116,39 @@ func rejectCSVTapscript(ptx psbt.Packet) errors.Error {
 		}
 	}
 	return nil
+}
+
+// exitClosureSpendError tells the client its input reveals a unilateral exit closure, which the
+// operator never countersigns, and which path is left to spend the vtxo.
+func exitClosureSpendError(
+	closure script.Closure, vtxoScript script.VtxoScript, txid string, inputIndex int,
+) errors.Error {
+	var locktime arklib.RelativeLocktime
+	switch c := closure.(type) {
+	case *script.CSVMultisigClosure:
+		locktime = c.Locktime
+	case *script.ConditionCSVMultisigClosure:
+		locktime = c.Locktime
+	}
+	unit := "seconds"
+	if locktime.Type == arklib.LocktimeTypeBlock {
+		unit = "blocks"
+	}
+
+	reason := "the vtxo script has no forfeit closure, so the vtxo can only be unrolled onchain"
+	if forfeits := len(vtxoScript.ForfeitClosures()); forfeits > 0 {
+		reason = fmt.Sprintf(
+			"reveal one of the %d forfeit closures of the vtxo script instead", forfeits,
+		)
+	}
+
+	return errors.INVALID_PSBT_INPUT.New(
+		"input %d reveals the unilateral exit closure (CSV %d %s), which can't be spent "+
+			"offchain: %s", inputIndex, locktime.Value, unit, reason,
+	).WithMetadata(errors.InputMetadata{
+		Txid:       txid,
+		InputIndex: inputIndex,
+	})
 }
 
 // allSignerPubkeys returns the current signer pubkey plus every deprecated one regardless of cutoff date.
