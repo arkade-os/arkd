@@ -1337,6 +1337,11 @@ func TestSubmitOffchainTx(t *testing.T) {
 					opts:   []oneShotOption{withoutForfeitLeaf},
 					reason: "the vtxo script has no forfeit closure",
 				},
+				{
+					name:   "exit closure carrying a condition",
+					opts:   []oneShotOption{spendingConditionExitLeaf},
+					reason: "reveal one of the 1 forfeit closures of the vtxo script instead",
+				},
 			} {
 				t.Run(tt.name, func(t *testing.T) {
 					tx := newTestOneShotTx(t, 1, tt.opts...)
@@ -2240,6 +2245,8 @@ type conditionConfig struct {
 	noExit    bool
 	exitOnly  bool
 	spendExit bool
+	// conditionExit makes the exit closure a ConditionCSVMultisigClosure instead of a plain one.
+	conditionExit bool
 }
 
 type oneShotOption func(*conditionConfig)
@@ -2258,6 +2265,11 @@ func spendingExitLeaf(c *conditionConfig) {
 // withoutForfeitLeaf drops the forfeit closure, leaving the exit one as the only leaf to reveal.
 func withoutForfeitLeaf(c *conditionConfig) {
 	c.exitOnly = true
+	c.spendExit = true
+}
+
+func spendingConditionExitLeaf(c *conditionConfig) {
+	c.conditionExit = true
 	c.spendExit = true
 }
 
@@ -2290,12 +2302,19 @@ func newTestOneShotTx(t *testing.T, numInputs int, opts ...oneShotOption) testOn
 			},
 		}
 	}
+	csvClosure := script.CSVMultisigClosure{
+		Locktime:        exitDelay,
+		MultisigClosure: script.MultisigClosure{PubKeys: []*btcec.PublicKey{ownerPrv.PubKey()}},
+	}
+	var exitClosure script.Closure = &csvClosure
+	if cfg.conditionExit {
+		exitClosure = &script.ConditionCSVMultisigClosure{
+			Condition:          testConditionScript,
+			CSVMultisigClosure: csvClosure,
+		}
+	}
 	vtxoScript := &script.TapscriptsVtxoScript{Closures: []script.Closure{
-		forfeitClosure,
-		&script.CSVMultisigClosure{
-			Locktime:        exitDelay,
-			MultisigClosure: script.MultisigClosure{PubKeys: []*btcec.PublicKey{ownerPrv.PubKey()}},
-		},
+		forfeitClosure, exitClosure,
 	}}
 	if cfg.noExit {
 		vtxoScript.Closures = vtxoScript.Closures[:1]
