@@ -3,7 +3,7 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/d5cc6833999746cffdfe0598f7bc801a57b887a9";
-    enclave.url = "github:ArkLabsHQ/enclave/d4fb3f5b07f41cdd1dfdbb5fe181f880486b2d5e"; # v0.3.0
+    enclave.url = "github:ArkLabsHQ/enclave/15e787b378d37551cace662fa23701f58546a1cd"; # v0.4.0
   };
 
   outputs =
@@ -25,7 +25,7 @@
       buildGoModule = pkgs.buildGoModule.override { inherit go; };
 
       # Version here needs to be bumped to match arkd prior to a new EIF tag and deployment.
-      version = "0.9.28";
+      version = "0.9.29";
 
       arkd-signer = buildGoModule {
         pname = "arkd-signer";
@@ -190,7 +190,7 @@
           ENCLAVE_PREVIOUS_PCR0 = "3ceb92a9f830e8a901f6a3c164ec6a3357b939f603df1e58b7243773cfef9257e2dfbc717fa57235f037cfc14b0624c8";
           ENCLAVE_DEV = "false";
           ENCLAVE_METRICS = "true";
-          ENCLAVE_MIGRATION_COOLDOWN = "30m";
+          ENCLAVE_MIGRATION_COOLDOWN = "10m";
           ENCLAVE_VERIFY_CLOCK_SOURCE = "true";
           ENCLAVE_AWS_REGION = "eu-central-1";
           ENCLAVE_UPSTREAM = "h2c";
