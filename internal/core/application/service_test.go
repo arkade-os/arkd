@@ -1362,6 +1362,48 @@ func TestSubmitOffchainTx(t *testing.T) {
 			require.Empty(t, tx.offchainTxs.added, "nothing must be signed nor cached")
 		})
 
+		// Revealing the unilateral exit closure asks the operator to countersign a path it
+		// never signs. The error must name that path and what is left to do with the vtxo.
+		t.Run("checkpoint spending the unilateral exit closure", func(t *testing.T) {
+			for _, tt := range []struct {
+				name   string
+				opts   []oneShotOption
+				reason string
+			}{
+				{
+					name:   "vtxo script with a forfeit closure",
+					opts:   []oneShotOption{spendingExitLeaf},
+					reason: "reveal one of the 1 forfeit closures of the vtxo script instead",
+				},
+				{
+					name:   "vtxo script without a forfeit closure",
+					opts:   []oneShotOption{withoutForfeitLeaf},
+					reason: "the vtxo script has no forfeit closure",
+				},
+				{
+					name:   "exit closure carrying a condition",
+					opts:   []oneShotOption{spendingConditionExitLeaf},
+					reason: "reveal one of the 1 forfeit closures of the vtxo script instead",
+				},
+			} {
+				t.Run(tt.name, func(t *testing.T) {
+					tx := newTestOneShotTx(t, 1, tt.opts...)
+
+					resp, appErr := tx.svc.SubmitOffchainTx(
+						t.Context(), tx.signedCheckpoints, tx.arkTx,
+					)
+					require.Error(t, appErr)
+					require.Nil(t, resp)
+					require.Equal(t, errors.INVALID_PSBT_INPUT.Code, appErr.Code())
+					require.Contains(
+						t, appErr.Error(), "unilateral exit closure (CSV 512 seconds)",
+					)
+					require.Contains(t, appErr.Error(), tt.reason)
+					require.Empty(t, tx.offchainTxs.added, "nothing must be signed nor cached")
+				})
+			}
+		})
+
 		t.Run("an input is checked for bans by its stored script", func(t *testing.T) {
 			spend := testOffchainTxSpendingVtxo(t)
 			svc := testSubmitOffchainTxService(t, spend.vtxo, convictionRepoStub{
@@ -2310,6 +2352,10 @@ type conditionConfig struct {
 	condition []byte
 	witness   wire.TxWitness
 	noExit    bool
+	exitOnly  bool
+	spendExit bool
+	// conditionExit makes the exit closure a ConditionCSVMultisigClosure instead of a plain one.
+	conditionExit bool
 }
 
 type oneShotOption func(*conditionConfig)
@@ -2319,6 +2365,21 @@ func withCondition(condition []byte, witness wire.TxWitness) oneShotOption {
 		c.condition = condition
 		c.witness = witness
 	}
+}
+
+func spendingExitLeaf(c *conditionConfig) {
+	c.spendExit = true
+}
+
+// withoutForfeitLeaf drops the forfeit closure, leaving the exit one as the only leaf to reveal.
+func withoutForfeitLeaf(c *conditionConfig) {
+	c.exitOnly = true
+	c.spendExit = true
+}
+
+func spendingConditionExitLeaf(c *conditionConfig) {
+	c.conditionExit = true
+	c.spendExit = true
 }
 
 // newTestOneShotTx builds a tx spending numInputs vtxos of 10,000 sats each to a single
@@ -2350,27 +2411,41 @@ func newTestOneShotTx(t *testing.T, numInputs int, opts ...oneShotOption) testOn
 			},
 		}
 	}
+	csvClosure := script.CSVMultisigClosure{
+		Locktime:        exitDelay,
+		MultisigClosure: script.MultisigClosure{PubKeys: []*btcec.PublicKey{ownerPrv.PubKey()}},
+	}
+	var exitClosure script.Closure = &csvClosure
+	if cfg.conditionExit {
+		exitClosure = &script.ConditionCSVMultisigClosure{
+			Condition:          testConditionScript,
+			CSVMultisigClosure: csvClosure,
+		}
+	}
 	vtxoScript := &script.TapscriptsVtxoScript{Closures: []script.Closure{
-		forfeitClosure,
-		&script.CSVMultisigClosure{
-			Locktime:        exitDelay,
-			MultisigClosure: script.MultisigClosure{PubKeys: []*btcec.PublicKey{ownerPrv.PubKey()}},
-		},
+		forfeitClosure, exitClosure,
 	}}
 	if cfg.noExit {
 		vtxoScript.Closures = vtxoScript.Closures[:1]
+	}
+	if cfg.exitOnly {
+		vtxoScript.Closures = vtxoScript.Closures[1:]
 	}
 	tapKey, tapTree, err := vtxoScript.TapTree()
 	require.NoError(t, err)
 	tapscripts, err := vtxoScript.Encode()
 	require.NoError(t, err)
-	forfeitScript, err := vtxoScript.Closures[0].Script()
+	spendIndex := 0
+	if cfg.spendExit {
+		spendIndex = len(vtxoScript.Closures) - 1
+	}
+	spendScript, err := vtxoScript.Closures[spendIndex].Script()
 	require.NoError(t, err)
-	forfeitProof, err := tapTree.GetTaprootMerkleProof(
-		txscript.NewBaseTapLeaf(forfeitScript).TapHash(),
+	spendProof, err := tapTree.GetTaprootMerkleProof(
+		txscript.NewBaseTapLeaf(spendScript).TapHash(),
 	)
 	require.NoError(t, err)
-	ctrlBlock, err := txscript.ParseControlBlock(forfeitProof.ControlBlock)
+	ctrlBlock, err := txscript.ParseControlBlock(spendProof.ControlBlock)
 	require.NoError(t, err)
 
 	const amount = int64(10_000)
@@ -2395,7 +2470,7 @@ func newTestOneShotTx(t *testing.T, numInputs int, opts ...oneShotOption) testOn
 			Amount:   amount,
 			Tapscript: &waddrmgr.Tapscript{
 				ControlBlock:   ctrlBlock,
-				RevealedScript: forfeitProof.Script,
+				RevealedScript: spendProof.Script,
 			},
 			RevealedTapscripts: tapscripts,
 			ConditionWitness:   cfg.witness,
