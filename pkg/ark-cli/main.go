@@ -744,28 +744,38 @@ func parseReceivers(receveirsJSON string) ([]clientlib.Receiver, error) {
 	return receivers, nil
 }
 
-func sendOffchain(ctx *cli.Context, receivers []clientlib.Receiver) error {
-	var onchainReceivers, offchainReceivers []clientlib.Receiver
-
+// onchainReceiver returns the onchain receiver to exit to, or nil if all receivers are offchain.
+// A collaborative exit pays a single onchain receiver, any other combination is an error.
+func onchainReceiver(receivers []clientlib.Receiver) (*clientlib.Receiver, error) {
 	for _, receiver := range receivers {
-		if receiver.IsOnchain() {
-			onchainReceivers = append(onchainReceivers, receiver)
-		} else {
-			offchainReceivers = append(offchainReceivers, receiver)
+		if !receiver.IsOnchain() {
+			continue
 		}
+		if len(receivers) > 1 {
+			return nil, fmt.Errorf(
+				"onchain receiver %s must be the only receiver of the transaction", receiver.To,
+			)
+		}
+		return &receiver, nil
+	}
+	return nil, nil
+}
+
+func sendOffchain(ctx *cli.Context, receivers []clientlib.Receiver) error {
+	onchain, err := onchainReceiver(receivers)
+	if err != nil {
+		return err
 	}
 
-	if len(onchainReceivers) > 0 {
-		res, err := client.CollaborativeExit(
-			ctx.Context, onchainReceivers[0].To, onchainReceivers[0].Amount,
-		)
+	if onchain != nil {
+		res, err := client.CollaborativeExit(ctx.Context, onchain.To, onchain.Amount)
 		if err != nil {
 			return err
 		}
 		return printJSON(map[string]string{"txid": res.CommitmentTxid})
 	}
 
-	res, err := client.SendOffChain(ctx.Context, offchainReceivers)
+	res, err := client.SendOffChain(ctx.Context, receivers)
 	if err != nil {
 		return err
 	}
