@@ -42,5 +42,12 @@ func TestOnchainReceiver(t *testing.T) {
 				t.Fatalf("expected an error for %v, got %v", receivers, err)
 			}
 		}
+
+		withAsset := onchain
+		withAsset.Assets = []clientlib.Asset{{AssetId: "asset", Amount: 1}}
+		_, err := onchainReceiver([]clientlib.Receiver{withAsset})
+		if err == nil || !strings.Contains(err.Error(), "cannot send assets") {
+			t.Fatalf("expected an error for an asset, got %v", err)
+		}
 	})
 }

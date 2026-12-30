@@ -745,7 +745,7 @@ func parseReceivers(receveirsJSON string) ([]clientlib.Receiver, error) {
 }
 
 // onchainReceiver returns the onchain receiver to exit to, or nil if all receivers are offchain.
-// A collaborative exit pays a single onchain receiver, any other combination is an error.
+// A collaborative exit pays BTC to a single onchain receiver, anything else is an error.
 func onchainReceiver(receivers []clientlib.Receiver) (*clientlib.Receiver, error) {
 	for _, receiver := range receivers {
 		if !receiver.IsOnchain() {
@@ -755,6 +755,9 @@ func onchainReceiver(receivers []clientlib.Receiver) (*clientlib.Receiver, error
 			return nil, fmt.Errorf(
 				"onchain receiver %s must be the only receiver of the transaction", receiver.To,
 			)
+		}
+		if len(receiver.Assets) > 0 {
+			return nil, fmt.Errorf("cannot send assets to onchain receiver %s", receiver.To)
 		}
 		return &receiver, nil
 	}
